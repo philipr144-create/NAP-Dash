@@ -4,9 +4,12 @@ from pathlib import Path
 import re
 import time
 import threading
+import math
+import json
+from server.nap_turn_diagnostics import model_summary
 
 ROOT = Path("/data/media/0/realdata")
-PATTERN = re.compile(r"[0-9]{8}--[0-9a-fA-F]{10,40}--[0-9]{1,4}")
+PATTERN = re.compile(r"[0-9a-fA-F]{8}--[0-9a-fA-F]{10,40}--[0-9]{1,4}")
 REPLAY_LOCK = threading.Lock()
 
 def get(obj, key, default=None):
@@ -27,7 +30,26 @@ def number(value):
         pass
     return None
 
-def replay(segment, source="qlog"):
+def replay_path_flag(value):
+    if value not in ('true', 'false'):
+        raise ValueError('include_model_path must be true or false')
+    return value == 'true'
+
+
+def replay_options(start_s=0., end_s=60., sample_hz=2., include_model_path=False):
+    for value in (start_s, end_s, sample_hz):
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError('Replay window and sampling must be finite numbers')
+    if not 0 <= start_s < end_s <= 65 or not .5 <= sample_hz <= 20:
+        raise ValueError('Choose 0 <= start_s < end_s <= 65 and 0.5 <= sample_hz <= 20')
+    if type(include_model_path) is not bool:
+        raise ValueError('include_model_path must be boolean')
+    if (end_s-start_s)*sample_hz > (100 if include_model_path else 120)+1e-6:
+        raise ValueError('Narrow the replay window for this sample rate/path detail')
+    return float(start_s), float(end_s), float(sample_hz), include_model_path
+
+def replay(segment, source="qlog", start_s=0., end_s=60., sample_hz=2., include_model_path=False):
+    start_s, end_s, sample_hz, include_model_path = replay_options(start_s, end_s, sample_hz, include_model_path)
     if not PATTERN.fullmatch(segment):
         raise ValueError("Invalid segment name")
     if source not in ("qlog", "rlog"):
@@ -55,11 +77,14 @@ def replay(segment, source="qlog"):
     previous = {}
     services = {}
     scanned = 0
-    next_sample = 0
+    next_sample = start_s
+    source_times = {}
     truncated = False
 
     def event(t, field, old, new, kind="change"):
         nonlocal truncated
+        if t < start_s or t > end_s:
+            return
         if len(events) >= 140:
             truncated = True
             return
@@ -91,14 +116,14 @@ def replay(segment, source="qlog"):
             service = msg.which()
             if service not in (
                 "carState", "selfdriveState", "controlsState",
-                "carControl", "pandaStates", "onroadEvents", "can"
+                "carControl", "pandaStates", "onroadEvents", "can", "modelV2", "drivingModelData", "logMessage"
             ):
                 continue
             mono = msg.logMonoTime / 1e9
             if first is None:
                 first = mono
             t = max(0, mono-first)
-            if t > 65:
+            if t > end_s:
                 break
             data = getattr(msg, service)
         except Exception:
@@ -106,12 +131,20 @@ def replay(segment, source="qlog"):
 
         services[service] = services.get(service, 0) + 1
         values = {}
+        source_times[service] = mono
 
         try:
             if service == "carState":
                 cruise = get(data, "cruiseState")
                 values = {
                     "speed_mps": number(get(data, "vEgo")),
+                    "left_blinker": get(data, "leftBlinker"),
+                    "right_blinker": get(data, "rightBlinker"),
+                    "can_valid": get(data, "canValid"),
+                    "left_blindspot": get(data, "leftBlindspot"),
+                    "right_blindspot": get(data, "rightBlindspot"),
+                    "steering_disengage": get(data, "steeringDisengage"),
+                    "gear": str(get(data, "gearShifter", "unknown")),
                     "steering_angle": number(get(data, "steeringAngleDeg")),
                     "steering_torque": number(get(data, "steeringTorque")),
                     "steering_pressed": bool(get(data, "steeringPressed", False)),
@@ -169,6 +202,19 @@ def replay(segment, source="qlog"):
                     ]
                 }
 
+            elif service == 'modelV2':
+                values = {'model': model_summary(data, include_model_path)}
+            elif service == 'drivingModelData':
+                values = {'driving_model': {'frame_id': get(data, 'frameId'),
+                          'desired_curvature': number(get(get(data, 'action'), 'desiredCurvature'))}}
+            elif service == 'logMessage':
+                try:
+                    text = json.loads(str(data)).get('msg', '')
+                except (ValueError, TypeError, AttributeError):
+                    text = str(data)
+                if any(tag in text for tag in ('NAV intent', 'NAP turn', 'NAP_CITY_TURN', 'NAP_TURN_LONG')):
+                    event(t, 'intent_log', None, text[:1800], 'intent_arbitration')
+                continue
             elif service == "can":
                 for frame in data:
                     if int(get(frame, "address", -1)) != 0x45:
@@ -205,17 +251,22 @@ def replay(segment, source="qlog"):
                     continue
             event(t, key, old, value)
 
-        if t >= next_sample and len(samples) < 110:
-            next_sample = t + 0.5
+        if t+1e-6 >= next_sample and len(samples) < 121:
+            next_sample = start_s + (math.floor((t-start_s)*sample_hz+1e-6)+1)/sample_hz
             samples.append({
                 "segment_s": round(t, 3),
+                "source_ages_s": {k: round(mono-v, 4) for k, v in source_times.items()},
                 "state": {
                     k: v for k, v in previous.items()
                     if k not in ("onroad_events", "panda_faults")
                 }
             })
 
-    return {
+    result = {
+        "version": 2,
+        "window": {'start_s': start_s, 'end_s': end_s, 'sample_hz': sample_hz, 'include_model_path': include_model_path},
+        "model_path_available": bool(services.get('modelV2')),
+        "missing_data_note": None if services.get('modelV2') else 'No modelV2 path in this source; qlogs may only contain drivingModelData.',
         "segment": segment,
         "source": source,
         "timebase": "seconds since first selected log message",
@@ -228,3 +279,6 @@ def replay(segment, source="qlog"):
         "decode_seconds": round(time.monotonic()-start, 2),
         "read_only": True,
     }
+    if len(json.dumps(result, allow_nan=False).encode()) > 327680:
+        raise ValueError('Replay response too large; narrow the window or omit model paths')
+    return result

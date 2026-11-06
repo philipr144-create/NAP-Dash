@@ -11,9 +11,11 @@ import tempfile
 from .mapped_stop_signs import fetch_stops
 from .road_stop_lookup import RoadStopLookup
 from .vehicle_snapshot import wheel_speed, motion_sample
+from .vehicle_snapshot import wheel_speed as wheel_speed_sample, yaw_rate as yaw_rate_sample
 from .navigation_timing import ProgressTiming, ManeuverCompletion
 from .position_observer import PositionObserver, observation_snapshot
-from .live_guidance import render as render_live_guidance
+from .segment_match import nearest_segment
+from .tesla_gps_assist import select_fix, enabled as tesla_gps_enabled
 from .navigation_trace import NavigationTrace, snapshot as trace_snapshot
 
 STOP_SETTINGS_PATH = Path('/data/nap_turn_settings.json')
@@ -86,40 +88,17 @@ class Route:
                 raise ValueError('Invalid route instructions')
 
     def match(self, location, progress, ahead, bearing=None):
-        best = None
-        candidates = []
-        self.heading_error_deg = None
-        # Cumulative distances are sorted. Inspect the same inclusive window
-        # without scanning/copying the full route on every guidance update.
         key = lambda point: point[1]
         start = max(0, bisect_left(self.points, progress-25, key=key)-1)
         end = min(len(self.points)-1, bisect_right(self.points, progress+ahead, key=key))
-        for index in range(start, end):
-            a, aa = self.points[index]
-            b, ba = self.points[index+1]
-            if ba-aa < .01 or ba < progress - 25 or aa > progress + ahead:
-                continue
-            scale = math.cos(math.radians(location[1]))
-            x, y = (b[0]-a[0])*scale, b[1]-a[1]
-            u, v = (location[0]-a[0])*scale, location[1]-a[1]
-            t = max(0, min(1, (u*x+v*y)/(x*x+y*y or 1)))
-            error = distance(location, [a[0]+(b[0]-a[0])*t, a[1]+(b[1]-a[1])*t])
-            segment_bearing = math.degrees(math.atan2(x, y)) % 360
-            heading_error = (abs((segment_bearing-bearing+180) % 360-180)
-                             if bearing is not None and math.isfinite(bearing) else None)
-            if heading_error is not None and heading_error > 35:
-                continue
-            candidates.append((error, aa+(ba-aa)*t))
-            if best is None or error < best[0]:
-                best = error, aa+(ba-aa)*t
-                self.heading_error_deg = heading_error
-        # Nearby but substantially different positions along the route are ambiguous.
-        # Do not jump to a later loop, crossing, or parallel route segment.
-        self.match_ambiguous = best is not None and any(
-            error <= best[0]+8 and abs(along-best[1]) > 60
-            for error, along in candidates)
+        lon, lat = location
+        scale = math.cos(math.radians(lat))
+        def xy(point):
+            return (111195 * (point[0]-lon) * scale, 111195 * (point[1]-lat))
+        best, self.match_ambiguous = nearest_segment(self.points, 0, 0, bearing, start, end, xy)
+        self.heading_error_deg = best[2] if best else None
         self.match_error_m = best[0] if best else None
-        return None if self.match_ambiguous else best
+        return None if best is None or self.match_ambiguous else best[:2]
 
     def guidance(self, progress, label, route_id, selected_index=None):
         # Retain the intersection until actually passed; do not skip it 6 m early.
@@ -251,9 +230,6 @@ class NavigationTracker:
         self.lock = threading.RLock()
         self.timing = ProgressTiming()
         self.completion = ManeuverCompletion()
-        self.display_completion = ManeuverCompletion()
-        self.guidance_nav = None
-        self.guidance_received_mono = None
         self.trace = NavigationTrace()
         self.position_observer = PositionObserver()
         self.position_observation = {'mode': 'live_guidance', 'used_for_control': False, 'used_for_guidance': False,
@@ -295,6 +271,7 @@ class NavigationTracker:
         self.off_since = None
         self.nav = {'route_state': 'inactive'}
         self.message = 'Choose a destination. The comma supplies GPS.'
+        self.cache_retry_pending = False
         self.restore_cache()
 
     def save_cache(self):
@@ -337,7 +314,16 @@ class NavigationTracker:
             if len(raw) > ROUTE_CACHE_MAX_BYTES:
                 return
             data = json.loads(raw)
-            if data.get('version') != 1 or not 0 <= time.time()-data['saved_at'] <= 24*3600:
+            age = time.time()-data['saved_at']
+            if data.get('version') != 1:
+                return
+            if age < 0:
+                # AGNOS can start with an old clock before time synchronization.
+                # Retry this saved route after the clock catches up.
+                self.cache_retry_pending = True
+                return
+            self.cache_retry_pending = False
+            if age > 24*3600:
                 return
             destination = data['destination']
             coordinate(destination['location'])
@@ -372,11 +358,16 @@ class NavigationTracker:
 
     def run(self):
         next_road_lookup = -1e9
+        next_cache_retry = -1e9
         while not self.quit.is_set():
             cycle_start = time.monotonic()
             try:
+                with self.lock:
+                    if (self.cache_retry_pending and self.destination is None
+                            and cycle_start >= next_cache_retry):
+                        next_cache_retry = cycle_start + 5
+                        self.restore_cache()
                 fix = self.location.sample()
-                self.observe_position(fix, time.monotonic())
                 self.tick(fix)
                 # Optional map work stays at 1 Hz; only guidance runs faster.
                 if cycle_start >= next_road_lookup:
@@ -389,8 +380,14 @@ class NavigationTracker:
                                               and mapped_stops_enabled()
                                               and self.stop_state in ('ready', 'partial')
                                               and self.progress <= self.stop_coverage_end)
-                    self.road_stops.tick(fix, route_stop_covered)
+                    self.road_stops.tick(self.fix, route_stop_covered)
             except Exception:
+                try:
+                    import traceback
+                    with open('/tmp/nap_nav_error.log', 'a') as f:
+                        f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Exception in route_tracking run loop:\n{traceback.format_exc()}\n")
+                except Exception:
+                    pass
                 with self.lock:
                     self.fix = None
                     try:
@@ -411,7 +408,11 @@ class NavigationTracker:
             next_stop = self.next_stop() if stop_enabled else None
             return {'ok': True, 'enabled': bridge_status['enabled'], 'bridge': bridge_status, 'gps_ready': fresh,
                     'accuracy_m': self.fix['accuracy_m'] if fresh else None,
+                    'accuracy_source': self.fix.get('accuracy_source', self.fix['source']) if fresh else None,
+                    'route_match': self.route_match_status(),
                     'trace': {'records_this_process':self.trace.count,'last_error':self.trace.error},
+                    'tesla_gps_assist': {'enabled': tesla_gps_enabled(),
+                                         'position_source': self.fix['source'] if fresh else None},
                     'position_observer': observation_snapshot(self.position_observation, now),
                     'destination': self.destination, 'navigation': self.current_guidance(now),
                     'control_navigation': self.nav,
@@ -485,8 +486,21 @@ class NavigationTracker:
                          name='nap-mapped-stops', daemon=True).start()
 
     def set_enabled(self, enabled):
+        if type(enabled) is not bool:
+            raise ValueError('enabled must be a boolean')
+        if enabled:
+            from .vehicle_snapshot import require_park
+            require_park()
+        from openpilot.common.params import Params
         with self.lock:
-            self.bridge.set_enabled(enabled)
+            # Keep the paired switch and the model's persisted permission aligned.
+            # Set the bridge last when enabling so a failed parameter write cannot
+            # advertise navigation authority that the model did not receive.
+            if not enabled:
+                self.bridge.set_enabled(False)
+            Params().put_bool("NAPNavigationManeuvers", enabled)
+            if enabled:
+                self.bridge.set_enabled(True)
             return self.status()
 
     def start(self, destination):
@@ -494,6 +508,7 @@ class NavigationTracker:
         label = str(destination.get('label', 'Destination'))[:160]
         with self.lock:
             self.generation += 1
+            self.cache_retry_pending = False
             self.bridge.route_active = True
             self.bridge.clear('New destination; waiting for route and GPS')
             if self.clear:
@@ -513,6 +528,7 @@ class NavigationTracker:
     def stop(self):
         with self.lock:
             self.generation += 1
+            self.cache_retry_pending = False
             self.destination = None
             self.clear_cache()
             self.route = None
@@ -597,13 +613,17 @@ class NavigationTracker:
                                              'valid': False, 'received_mono': now,
                                              'reason': 'observer_error', 'error': type(exc).__name__}
 
+    def route_match_status(self):
+        return {'cross_track_m': getattr(self.route, 'match_error_m', None),
+                'heading_error_deg': getattr(self.route, 'heading_error_deg', None),
+                'ambiguous': getattr(self.route, 'match_ambiguous', False)}
+
     def record_trace(self, event, now, fix=None, found=None, nav=None):
         decision=trace_snapshot('/dev/shm/nap_navigation_decision.json',now,'received_mono')
         signal=trace_snapshot('/dev/shm/nap_navigation_signal_status.json',now,'time',1)
         request=trace_snapshot('/dev/shm/nap_navigation_signal_request.json',now,'time',1)
-        data={'generation':self.generation,'gps':fix,'match':found,'progress_m':self.progress,
+        data={'generation':self.generation,'gps':fix,'match':found,'route_match':self.route_match_status(),'progress_m':self.progress,
               'position_observer':self.position_observation,
-              'live_guidance':self.guidance_nav, 'live_guidance_mono':self.guidance_received_mono,
               'timing':{'reason':self.timing.reason,'raw_m':self.timing.raw,'innovation_m':self.timing.innovation},
               'guidance':{k:(nav or self.nav).get(k) for k in ('route_state','maneuver_id','maneuver')},
               'model':decision,'signal':signal,'signal_request':request}
@@ -611,45 +631,31 @@ class NavigationTracker:
                          continuous=event=='guidance' or self.route is not None)
 
     def current_guidance(self, now):
-        if (self.guidance_nav is not None and self.guidance_received_mono is not None
-                and 0 <= now-self.guidance_received_mono <= .5
-                and self.guidance_nav.get('route_id') == self.route_id
-                and self.destination is not None):
-            return self.guidance_nav
         return self.nav
 
-    def publish_guidance(self, now):
-        # Only the human-facing callback receives this estimate. self.nav and
-        # every bridge call remain on the existing control path.
-        with self.lock:
-            was_motion_guidance = self.guidance_nav is not None
-            displayed = None
-            try:
-                if self.position_observer.route_key == self.route_id:
-                    displayed = render_live_guidance(self.route, self.route_id, self.destination,
-                                                     observation_snapshot(self.position_observation, now),
-                                                     self.display_completion, now)
-            except Exception:
-                displayed = None
-            self.position_observation['used_for_guidance'] = displayed is not None
-            self.guidance_nav = displayed
-            self.guidance_received_mono = now if displayed is not None else None
-            payload = displayed if displayed is not None else self.nav
-            if self.update and payload.get('route_state') in ('active', 'arrived'):
-                self.update(payload)
-            elif was_motion_guidance and self.clear:
-                self.clear()
+    def publish_guidance(self, was_active):
+        # The observer is diagnostic. Publish one route state and maneuver.
+        if self.update and self.nav.get('route_state') in ('active', 'arrived'):
+            self.update(self.nav)
+        elif was_active and self.clear:
+            self.clear()
 
     def tick(self, fix, now=None):
         now = time.monotonic() if now is None else now
         with self.lock:
+            was_active = self.nav.get('route_state') in ('active', 'arrived')
             self.control_tick(fix, now)
-            self.publish_guidance(now)
+            self.publish_guidance(was_active)
 
     def control_tick(self, fix, now=None):
         now = time.monotonic() if now is None else now
         with self.lock:
+            fix = select_fix(now, self.route, self.progress, fix, wheel_speed_sample(now), yaw_rate_sample(now))
+            if fix is not None and (fix['speed'] < 2 or
+                                    fix.get('wheel_speed') is not None and fix['wheel_speed'] < 2):
+                fix = dict(fix, bearing_deg=None)
             self.fix = fix
+            self.observe_position(fix, now)
             if self.destination is None:
                 self.bridge.route_active = False
                 self.bridge.clear('No route selected')
@@ -686,8 +692,7 @@ class NavigationTracker:
             # Anchor each GPS observation once. Re-matching a projected old
             # fix against advanced progress can count its projection twice.
             match_key = (id(self.route), self.route_id, fix.get('source'),
-                         fix.get('sample_mono', fix['mono']), tuple(fix['point']),
-                         fix.get('bearing_deg'))
+                         fix.get('sample_mono', fix['mono']))
             if match_key != getattr(self, '_match_key', None):
                 self._match_found = self.route.match(fix['point'], self.progress, ahead,
                                                      fix.get('bearing_deg'))
@@ -699,9 +704,13 @@ class NavigationTracker:
                 self.message = ('Ambiguous route position; navigation influence paused.'
                                 if getattr(self.route, 'match_ambiguous', False) else
                                 'Off route or uncertain GPS. Navigation influence paused.')
-                if self.off_since is None:
+                # Ambiguity or missing heading is not evidence of leaving the route.
+                # Require sustained geometric separation and a new fix to retry.
+                if self.route.match_ambiguous or self.route.match_error_m is None:
+                    self.off_since = None
+                elif self.off_since is None:
                     self.off_since = now
-                if now-self.off_since >= 5:
+                elif now-self.off_since >= 5 and fix['mono'] > self.last_request:
                     self.maybe_fetch(now)
                 self.record_trace('match_uncertain', now, fix, found)
                 return
@@ -733,6 +742,8 @@ class NavigationTracker:
             selected = self.completion.index(self.route,self.route_id,self.progress,found[1],
                                              fix.get('bearing_deg'),self.route.heading_error_deg,projection_valid)
             nav = self.route.guidance(self.progress, self.destination['label'], self.route_id, selected)
+            if fix.get('source', '').startswith('tesla-can'):
+                nav['source'] = fix['source']
             nav['route_context'].update(projection_valid=projection_valid,
                                         heading_error_deg=self.route.heading_error_deg,
                                         path_ambiguous=self.route.match_ambiguous,

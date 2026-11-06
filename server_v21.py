@@ -5,8 +5,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 from server.nap_sentry import Sentry
 from server.nap_control_diagnostics import ControlDiagnostics
+from server.nap_turn_diagnostics import TurnDiagnostics
+from server.nap_driving_evidence import DrivingEvidence
 from server.nap_bms_hires import BMS_HIRES  # NAP_BMS_HIRES_V1
-from server.nap_recorded_diagnostics import replay as replay_recorded, REPLAY_LOCK
+from server.nap_recorded_diagnostics import replay as replay_recorded, REPLAY_LOCK, replay_path_flag
 
 SENTRY = None
 import cereal.messaging as messaging
@@ -150,7 +152,7 @@ class HistoryDatabase:
     """Bounded SQLite history with non-blocking telemetry writes and diagnostics."""
     LIMITS = {
         "performance": 5000, "regen": 10000, "battery": 150000,
-        "efficiency": 10000, "charging": 5000, "settings": 5000, "control_diagnostic": 250,
+        "efficiency": 10000, "charging": 5000, "settings": 5000, "control_diagnostic": 250, "turn_diagnostic": 120, "driving_evidence": 720,
     }
     LEGACY = {
         "performance": "performance_runs.jsonl",
@@ -1254,8 +1256,9 @@ def telemetry():
     from server.phone_navigation.vehicle_snapshot import publish as publish_vehicle_snapshot
     init_globals()
     svcs = [
-        "carState", "selfdriveState", "controlsState",
-        "radarState", "deviceState", "carControl", "longitudinalPlan", "pandaStates", "onroadEvents"
+        carState, selfdriveState, controlsState, livePose,
+        "radarState", "deviceState", "carControl", "longitudinalPlan", "pandaStates", "onroadEvents",
+        "modelV2", "liveCalibration", "carOutput"
     ]
     sm = None
     while svcs:
@@ -1284,6 +1287,8 @@ def telemetry():
 
     last_time = time.monotonic()
     control_diag = ControlDiagnostics(HISTORY_DB)
+    turn_diag = TurnDiagnostics(HISTORY_DB)
+    driving_evidence = DrivingEvidence(HISTORY_DB)
     can_sock = messaging.sub_sock('can', conflate=False)  # NAP_BMS_NONCONFLATED_V1
 
     while not STOP.is_set():
@@ -1617,6 +1622,20 @@ def telemetry():
                         STATE["control_diagnostics"] = control_diag.status()
             except Exception as diag_error:
                 control_diag.last_error = str(diag_error)[:160]
+            try:
+                turn_diag.observe(sm, now)
+                if tick % 20 == 0:
+                    with LOCK:
+                        STATE['turn_diagnostics'] = dict(turn_diag.status(), city_turns_enabled=pm.get_bool('NAPCityTurns'))
+            except Exception as diag_error:
+                turn_diag.last_error = str(diag_error)[:160]
+            try:
+                driving_evidence.observe(sm, now)
+                if tick % 20 == 0:
+                    with LOCK:
+                        STATE['driving_evidence'] = driving_evidence.status()
+            except Exception as diag_error:
+                driving_evidence.last_error = str(diag_error)[:160]
             tick += 1
         except Exception: pass
         time.sleep(.05)
@@ -3071,7 +3090,10 @@ class Handler(BaseHTTPRequestHandler):
                 q = parse_qs(urlparse(self.path).query)
                 segment = q.get("segment", [""])[0]
                 source = q.get("source", ["qlog"])[0]
-                return self.send_json(replay_recorded(segment, source))
+                return self.send_json(replay_recorded(segment, source,
+                    start_s=float(q.get('start_s', ['0'])[0]), end_s=float(q.get('end_s', ['60'])[0]),
+                    sample_hz=float(q.get('sample_hz', ['2'])[0]),
+                    include_model_path=replay_path_flag(q.get('include_model_path', ['false'])[0])))
             except FileNotFoundError as e:
                 return self.send_json({"error":str(e)},404)
             except ValueError as e:

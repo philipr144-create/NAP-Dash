@@ -29,7 +29,7 @@ class ProgressTiming:
         if not all(finite(v) for v in (raw,sensor,now)) or not 0<=now-sensor<=3:
             self.reason='invalid_source_time';return None
         motion=projection_valid and finite(speed) and 0<=speed<=45
-        sensor_speed=gps_speed if finite(gps_speed) and 0<=gps_speed<=45 else speed
+        sensor_speed=speed  # Wheel motion drives dead reckoning, not held GPS velocity.
         new_route=route_key!=self.key
         gap=self.sensor is not None and sensor-self.sensor>3
         if new_route or self.sensor is None or gap:
@@ -38,12 +38,10 @@ class ProgressTiming:
             self.speed=sensor_speed if motion else None;self.previous_sample=sample_key
             self.reason='new_route' if new_route else 'reacquired'
             self.trusted=bool(motion and (new_route or initial))
-        elif sample_key!=self.previous_sample:
+        # Heading/receipt changes do not make a held position a new fix.
+        # An older fallback cannot rewind the accepted sensor-time anchor.
+        elif sample_key!=self.previous_sample and sensor>self.sensor:
             dt=sensor-self.sensor
-            if not 0<dt<=3:
-                self.reason='nonforward_sensor_time';return None
-            if not motion and self.speed is not None:
-                self.reason='odometry_or_projection_unavailable';return None
             if motion and self.speed is not None:
                 expected=self.anchor+(self.speed+sensor_speed)*.5*dt
                 innovation=raw-expected;self.innovation=innovation
@@ -62,9 +60,8 @@ class ProgressTiming:
             self.previous_sample=sample_key
         # Each tick projects from one sensor-time anchor, never from the last
         # already-projected output. Corrections can unwind an earlier overshoot.
-        value=self.anchor+((sensor_speed+speed)*.5*(now-sensor) if motion else 0.)
-        if not motion and self.progress is not None and not new_route:
-            value=self.progress  # Historic hold only; projection permission is false.
+        value=self.anchor+((self.speed+speed)*.5*(now-self.sensor)
+                           if motion and self.speed is not None else 0.)
         self.last_now=now;self.progress=value
         return value
 

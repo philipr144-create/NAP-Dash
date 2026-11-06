@@ -10,7 +10,7 @@ _samples = {}
 def publish(sm):
     """Called only by telemetry's subscriber thread; copy plain values."""
     samples = {}
-    for service in ('carState', 'carControl'):
+    for service in ('carState', 'carControl', 'livePose'):
         if (not sm.seen.get(service, False) or not sm.valid.get(service, False)
                 or not sm.alive.get(service, False)):
             continue
@@ -19,10 +19,14 @@ def publish(sm):
         if service == 'carState':
             sample.update(speed=float(message.vEgo), raw_speed=float(message.vEgoRaw),
                           gear=str(message.gearShifter), can_valid=bool(message.canValid),
-                          cruise_enabled=bool(message.cruiseState.enabled))
-        else:
+                          cruise_enabled=bool(message.cruiseState.enabled),
+                          steering_angle_deg=float(message.steeringAngleDeg),
+                          yaw_rate=float(message.yawRate) if hasattr(message, 'yawRate') else 0.0)
+        elif service == 'carControl':
             sample.update(enabled=bool(message.enabled), lat_active=bool(message.latActive),
                           long_active=bool(message.longActive))
+        elif service == 'livePose':
+            sample.update(yaw_rate=float(message.angularVelocityDevice.z))
         samples[service] = sample
     with _lock:
         _samples.clear()
@@ -39,6 +43,26 @@ def wheel_speed(now=None):
     samples = _fresh(time.monotonic() if now is None else now)
     speed = samples.get('carState', {}).get('speed')
     return speed if speed is not None and math.isfinite(speed) and 0 <= speed <= 45 else None
+
+
+def yaw_rate(now=None):
+    samples = _fresh(time.monotonic() if now is None else now)
+    # 1. Prefer livePose IMU gyro
+    lp_yaw = samples.get('livePose', {}).get('yaw_rate')
+    if lp_yaw is not None and math.isfinite(lp_yaw):
+        return lp_yaw
+    # 2. Check carState yawRate if non-zero
+    cs = samples.get('carState', {})
+    cs_yaw = cs.get('yaw_rate')
+    if cs_yaw is not None and math.isfinite(cs_yaw) and abs(cs_yaw) > 1e-4:
+        return cs_yaw
+    # 3. Kinematic bicycle model fallback from steering angle
+    speed = cs.get('speed')
+    steer_deg = cs.get('steering_angle_deg')
+    if speed is not None and steer_deg is not None and math.isfinite(speed) and math.isfinite(steer_deg):
+        wheel_angle_rad = math.radians(steer_deg / 15.0)
+        return float((speed / 2.96) * math.tan(wheel_angle_rad))
+    return 0.0
 
 
 def require_park(now=None):

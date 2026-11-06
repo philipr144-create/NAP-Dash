@@ -48,7 +48,7 @@ function render(result){
   const bridge=result.bridge||{};
   $('influence-status').textContent=`${bridge.state==='ready'?'ON · guidance available':bridge.state==='paused'?'ON · guidance PAUSED':bridge.state==='off'?'OFF · directions only':'Bridge state unavailable'}: ${bridge.reason||'Restart to load bridge diagnostics.'}`;
   if(result.maneuvers_enabled===false){
-    $('influence-status').textContent+=' · Model maneuvers OFF in NAP settings; the influence switch alone cannot enable turns.';
+    $('influence-status').textContent+=' · Turn assistance is OFF. Enable navigation influence while parked to coordinate both settings.';
   }else if(result.maneuvers_enabled!==true){
     $('influence-status').textContent+=' · Model maneuver setting unavailable.';
   }

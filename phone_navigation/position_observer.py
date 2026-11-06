@@ -8,6 +8,7 @@ position, lane localization, a stop-line detector, or a calibrated covariance.
 import math
 from bisect import bisect_left
 from collections import deque
+from .segment_match import nearest_segment
 
 EARTH_M = 6371000.0
 MOTION_MAX_AGE_S = .25
@@ -61,12 +62,10 @@ class PositionObserver:
         self.route_steps = []
         self.route_progress = None
         self.last_route_travel = None
-        self.acquisition = None
 
     def reset_match(self):
         self.route_progress = None
         self.last_route_travel = None
-        self.acquisition = None
 
     def xy(self, point):
         lon, lat = point
@@ -217,71 +216,23 @@ class PositionObserver:
     def match(self, x, y, heading, travel):
         if not self.route_points:
             return {'state': 'no_route'}
-        current = x, y, heading, travel
-        candidates = []
         start, end = 0, len(self.route_points) - 1
-        acquiring = self.route_progress is None
-        if acquiring:
-            if self.acquisition is None:
-                self.acquisition = {'position': current, 'cursor': 0, 'candidates': [], 'overflow': False}
-            # All chunks use one frozen observation; never combine positions
-            # from different times into a seemingly precise route match.
-            x, y, heading, travel = self.acquisition['position']
-            start = self.acquisition['cursor']
-            end = min(end, start + 256)
-        else:
+        if self.route_progress is not None:
             advanced = max(0., travel - (self.last_route_travel if self.last_route_travel is not None else travel))
-            start = max(0, bisect_left(self.route_points, self.route_progress - 25, key=lambda p: p[1]) - 1)
-            end = min(end, bisect_left(self.route_points, self.route_progress + max(60., advanced + 25), key=lambda p: p[1]) + 1)
-            if end - start > 512:
-                return {'state': 'route_window_too_dense'}
-        for index in range(start, end):
-            a, aa = self.route_points[index]
-            b, ba = self.route_points[index + 1]
-            if self.route_progress is not None:
-                if ba < self.route_progress - 25 or aa > self.route_progress + max(60., advanced + 25):
-                    continue
-            ax, ay = self.xy(a)
-            bx, by = self.xy(b)
-            vx, vy = bx - ax, by - ay
-            length = vx * vx + vy * vy
-            if length < .01:
-                continue
-            f = max(0., min(1., ((x - ax) * vx + (y - ay) * vy) / length))
-            error = math.hypot(x - ax - f * vx, y - ay - f * vy)
-            heading_error = abs(math.degrees(angle(math.atan2(vx, vy) - heading)))
-            if heading_error <= 35:
-                candidates.append((error, aa + f * (ba - aa), heading_error))
-        if acquiring:
-            candidates += self.acquisition['candidates']
-            if candidates:
-                best_error = min(c[0] for c in candidates)
-                candidates = [c for c in candidates if c[0] <= best_error + 8]
-            if len(candidates) > 128:
-                self.acquisition['overflow'] = True
-                candidates = sorted(candidates)[:128]
-            self.acquisition['candidates'] = candidates
-            self.acquisition['cursor'] = end
-            if end < len(self.route_points) - 1:
-                return {'state': 'matching_route', 'segments_checked': end,
-                        'segments_total': len(self.route_points) - 1}
-            overflow = self.acquisition['overflow']
-            self.acquisition = None
-            if overflow:
-                return {'state': 'ambiguous_candidate_overflow'}
-        if not candidates:
-            return {'state': 'heading_or_route_mismatch'}
-        best = min(candidates)
-        ambiguous = any(error <= best[0] + 8 and abs(along - best[1]) > 60 for error, along, _ in candidates)
+            key = lambda point: point[1]
+            start = max(0, bisect_left(self.route_points, self.route_progress-25, key=key)-1)
+            end = min(end, bisect_left(self.route_points, self.route_progress+max(60., advanced+25), key=key)+1)
+        best, ambiguous = nearest_segment(self.route_points, x, y,
+                                          None if heading is None else math.degrees(heading),
+                                          start, end, self.xy)
+        if best is None:
+            return {'state': 'route_mismatch'}
         if ambiguous or best[0] > 25:
             return {'state': 'ambiguous' if ambiguous else 'off_route', 'cross_track_m': round(best[0], 2)}
         self.route_progress, self.last_route_travel = best[1], travel
-        if acquiring:
-            # Re-match *now* within the acquired motion-bounded route window.
-            return self.match(*current)
         maneuver = next(((at, ident) for at, ident in self.route_steps if at >= best[1] - 8), None)
         return {'state': 'matched', 'progress_m': round(best[1], 2),
-                'cross_track_m': round(best[0], 2), 'heading_error_deg': round(best[2], 2),
+                'cross_track_m': round(best[0], 2), 'heading_error_deg': round(best[2], 2) if best[2] is not None else None,
                 'maneuver_id': maneuver[1] if maneuver else None,
                 'maneuver_distance_m': round(maneuver[0] - best[1], 2) if maneuver else None}
 
@@ -307,5 +258,5 @@ class PositionObserver:
         result.update(valid=True, point=[round(v, 8) for v in self.point(x, y)],
                       heading_deg=round(math.degrees(heading) % 360, 2),
                       error_budget_m=round(budget, 2), error_budget_kind='conservative_heuristic_not_covariance',
-                      route=self.match(x, y, heading, row[3]))
+                      route=self.match(x, y, heading if row[5] >= 2 else None, row[3]))
         return result
