@@ -1256,7 +1256,7 @@ def telemetry():
     from server.phone_navigation.vehicle_snapshot import publish as publish_vehicle_snapshot
     init_globals()
     svcs = [
-        carState, selfdriveState, controlsState, livePose,
+        "carState", "selfdriveState", "controlsState", "livePose",
         "radarState", "deviceState", "carControl", "longitudinalPlan", "pandaStates", "onroadEvents",
         "modelV2", "liveCalibration", "carOutput"
     ]

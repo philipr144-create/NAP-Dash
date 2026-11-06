@@ -126,6 +126,8 @@ def select_fix(now, route, progress, comma_fix, wheel_speed, yaw_rate=None):
     # Confidence check 2: Cross-check with comma fix if available
     accuracy = None
     accuracy_source = 'unknown'
+    tesla_hdop = motion.get('hdop', 1.0)
+    tesla_acc = max(3.0, 3.5 + (tesla_hdop if math.isfinite(tesla_hdop) else 1.0) * 2.0)
     if comma_fix is not None:
         c_acc = comma_fix.get('accuracy_m')
         if (isinstance(c_acc, (int, float)) and math.isfinite(c_acc)
@@ -139,10 +141,19 @@ def select_fix(now, route, progress, comma_fix, wheel_speed, yaw_rate=None):
                 # Comma fix has sane accuracy, Tesla is 45m+ away -> fallback to Comma GPS
                 return comma_fix
 
-            accuracy = max(3.0, c_acc + separation * 0.5)
+            # When separation is reasonable (<= 45m), Tesla GPS is corroborated.
+            # Bound accuracy by Tesla HDOP and Comma agreement, never inflate beyond 12m for corroborated fixes.
+            accuracy = min(12.0, max(3.0, min(c_acc, tesla_acc + separation * 0.15)))
             accuracy_source = 'corroborated_comma_gps'
+        else:
+            accuracy = min(12.0, tesla_acc)
+            accuracy_source = 'tesla_hdop'
+    else:
+        accuracy = min(12.0, tesla_acc)
+        accuracy_source = 'tesla_hdop'
 
-    bearing = dr_heading if eff_speed >= 2.0 else None
+    # Preserve heading at standstill (eff_speed < 0.5) so intersection orientation is never lost
+    bearing = dr_heading if (eff_speed >= 0.5 or dr_heading is not None) else None
     return {
         'point': [dr_lon, dr_lat],
         'mono': position['mono'],

@@ -651,8 +651,8 @@ class NavigationTracker:
         now = time.monotonic() if now is None else now
         with self.lock:
             fix = select_fix(now, self.route, self.progress, fix, wheel_speed_sample(now), yaw_rate_sample(now))
-            if fix is not None and (fix['speed'] < 2 or
-                                    fix.get('wheel_speed') is not None and fix['wheel_speed'] < 2):
+            # Preserve dead-reckoned or held heading at stops so intersection orientation is never lost
+            if fix is not None and fix.get('bearing_deg') is None and fix.get('speed', 0) < 0.5:
                 fix = dict(fix, bearing_deg=None)
             self.fix = fix
             self.observe_position(fix, now)
