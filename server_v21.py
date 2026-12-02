@@ -8,6 +8,8 @@ from server.nap_control_diagnostics import ControlDiagnostics
 from server.nap_turn_diagnostics import TurnDiagnostics
 from server.nap_driving_evidence import DrivingEvidence
 from server.nap_bms_hires import BMS_HIRES  # NAP_BMS_HIRES_V1
+from server.nap_bms_cac import decode_cac, fresh_cac, module_health
+from server.nap_dashboard_transport import compact_battery, compressed_body
 from server.nap_recorded_diagnostics import replay as replay_recorded, REPLAY_LOCK, replay_path_flag
 
 SENTRY = None
@@ -151,7 +153,7 @@ def lead_dict(lead):
 class HistoryDatabase:
     """Bounded SQLite history with non-blocking telemetry writes and diagnostics."""
     LIMITS = {
-        "performance": 5000, "regen": 10000, "battery": 150000,
+        "performance": 5000, "regen": 10000, "battery": 150000, "cac": 150000,
         "efficiency": 10000, "charging": 5000, "settings": 5000, "control_diagnostic": 250, "turn_diagnostic": 120, "driving_evidence": 720,
     }
     LEGACY = {
@@ -807,6 +809,12 @@ class TelemetryRecorder:
 
     def _battery_health(self, now, speed, power_kw, sample):
         bms = sample.get("bms", {})
+        cac = fresh_cac(bms, time.time())
+        if cac and cac["cac_observed_at"] != getattr(self, "last_cac_observed_at", None):
+            queued = HISTORY_DB.append("cac", {"recorded_at": cac["cac_observed_at"], **cac,
+                                      "source": "passive_bus1_0x7e2_page0", "brick_cac_available": False})
+            if queued:
+                self.last_cac_observed_at = cac["cac_observed_at"]
         voltage, current = num(bms.get("pack_v")), num(bms.get("pack_i"))
         load_a = -current
         cells = [num(v) for v in bms.get("bricks", []) if 2000 < num(v) < 5000]
@@ -832,6 +840,7 @@ class TelemetryRecorder:
             "min_cell_index": bms.get("bricks", []).index(min(cells)) if cells else None,
             "max_discharge": num(bms.get("max_discharge")), "max_regen": num(bms.get("max_regen")),
             "resting": abs(power_kw) < 2 and speed < .2,
+            **fresh_cac(bms, time.time()),
         })
         self.last_health_sample = now
         if now - self.last_snapshot < 60:
@@ -859,6 +868,9 @@ class TelemetryRecorder:
             "max_discharge_kw": round(max(valid("max_discharge") or [0]), 1),
             "max_regen_kw": round(max(valid("max_regen") or [0]), 1),
             "sample_count": len(rows), "resistance_samples": len(resistances),
+            **fresh_cac(latest, time.time()),
+            "module_voltage_columns": ["coverage", "oldest_unix_s", "newest_unix_s", "series_v", "spread_mv", "weakest_brick_index"],
+            "module_voltage": [[m[k] for k in ("voltage_coverage", "voltage_observed_at_oldest", "voltage_observed_at_newest", "series_voltage_v", "brick_spread_mv", "weakest_voltage_brick_index")] for m in module_health(sample)],
         }
         BATTERY_STORE.append(record)
         self.health_window = []
@@ -966,14 +978,19 @@ def battery_health_report(days=30):
         if idx is not None:
             weakest_counts[str(idx)] = weakest_counts.get(str(idx), 0) + 1
     weakest = max(weakest_counts, key=weakest_counts.get) if weakest_counts else None
-    trend = [{"t": row.get("recorded_at"), "capacity": row.get("nom_full_kwh"), "resistance": row.get("resistance_mohm"), "spread": row.get("cell_spread_mv"), "sag": row.get("voltage_sag_v"), "temp": row.get("pack_temp_c")} for row in rows]
+    trend = [{"t": row.get("recorded_at"), "capacity": row.get("nom_full_kwh"), "resistance": row.get("resistance_mohm"), "spread": row.get("cell_spread_mv"), "sag": row.get("voltage_sag_v"), "temp": row.get("pack_temp_c"), **{k: row.get(k) for k in ("cac_min_ah", "cac_avg_ah", "cac_max_ah", "cac_spread_ah", "cac_observed_at")}} for row in rows]
     live_bms = STATE.get("bms", {})
+    cac_live = fresh_cac(live_bms, time.time())
+    cac_observations = HISTORY_DB.read("cac", 1)
+    cac_latest = next(({k: row.get(k) for k in ("cac_min_ah", "cac_avg_ah", "cac_max_ah", "cac_spread_ah", "cac_observed_at")} for row in reversed(rows) if row.get("cac_min_ah") is not None and row.get("cac_observed_at") is not None), None)
+    if cac_observations:
+        cac_latest = cac_observations[0]
     live_cells = [num(v) for v in live_bms.get("bricks", []) if 2000 < num(v) < 5000]
     if live and (not trend or time.time() - num(trend[-1].get("t")) > 10):
         trend.append({
             "t": time.time(), "capacity": live, "resistance": None,
             "spread": round(max(live_cells) - min(live_cells), 1) if live_cells else None,
-            "sag": None, "temp": num(live_bms.get("max_t")) or None, "live": True,
+            "sag": None, "temp": num(live_bms.get("max_t")) or None, "live": True, **cac_live,
         })
     return {
         "days": days, "sample_count": len(rows), "qualified_sample_count": len(qualified),
@@ -991,6 +1008,9 @@ def battery_health_report(days=30):
         "weakest_brick": safe_int(weakest, -1) if weakest is not None else None,
         "peak_discharge_kw": round(max(values("peak_discharge_kw") or [0]), 1),
         "peak_regen_kw": round(max(values("peak_regen_kw") or [0]), 1),
+        "cac_live": cac_live or None, "cac_latest_recorded": cac_latest,
+        "module_health": module_health(STATE),
+        "module_mapping": "Sequential six-brick groups; physical mapping unverified. Temperatures and load estimates unavailable.",
         "trend": trend,
     }
 
@@ -1093,6 +1113,8 @@ def history_export(kind, format_name, limit=1000):
 def state_snapshot(view="summary"):
     navigation_snapshot()
     with LOCK:
+        if view == "battery_live":
+            return json.loads(json.dumps(compact_battery(STATE, module_health(STATE), fresh_cac(STATE.get("bms", {}), time.time()))))
         if view == "battery":
             return json.loads(json.dumps(STATE))
         keys = ("ts", "car", "drive", "control_modes", "lead1", "settings", "health", "engagement", "navigation")
@@ -1494,6 +1516,13 @@ def telemetry():
                                     STATE["bms"]["rated_range"] = val
                                     mark_battery(STATE, ("rated_range",), can_batch_ns / 1e9, addr, msg.src)
                                 
+                            elif addr == 0x7E2 and msg.src == 1:
+                                cac = decode_cac(d)
+                                if cac is not None:
+                                    cac['cac_observed_at'] = time.time() - (time.monotonic() - can_batch_ns / 1e9)
+                                    STATE['bms'].update(cac)
+                                    mark_battery(STATE, tuple(cac), can_batch_ns / 1e9, addr, msg.src)
+
                             elif addr == 0x6F2 and len(d) >= 8:
                                 mux = d[0]
                                 if mux <= 31 and d[1:8] != b"\xff" * 7:
@@ -1610,7 +1639,7 @@ def telemetry():
                     STATE["bms"]["min_t"] = min(valid_temps)
                     STATE["bms"]["max_t"] = max(valid_temps)
 
-                recorder_sample = {"car": dict(STATE["car"]), "bms": json.loads(json.dumps(STATE["bms"]))}
+                recorder_sample = {"_assistant_battery_stamps": dict(STATE.get("_assistant_battery_stamps", {})), "car": dict(STATE["car"]), "bms": json.loads(json.dumps(STATE["bms"]))}
 
             if recorder_sample is not None:
                 BMS_HIRES.tick(time.monotonic(), HISTORY_DB, STATE)
@@ -2848,6 +2877,10 @@ body{background:radial-gradient(circle at 38% 0%,#142e36 0,#09141a 42%,#070b0f 1
 .home-grid{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(230px,1fr) minmax(230px,1fr);gap:12px}.drive-hero,.drive-panel,.home-details{border:1px solid #31535c;border-radius:20px;background:linear-gradient(145deg,#162830,#0b151b);min-width:0;overflow:hidden}.drive-hero{padding:22px 26px;min-height:310px;position:relative;background:radial-gradient(circle at 22% 60%,#244b53 0,#14272f 42%,#0b171d 100%)}.drive-hero:after{content:'';position:absolute;inset:10px;border:1px solid #ffffff13;border-radius:14px;pointer-events:none}.hero-top,.panel-head{display:flex;align-items:center;justify-content:space-between;gap:12px}.hero-state{color:var(--green);font-size:.85rem;font-weight:900;letter-spacing:.15em;border:1px solid #438a6a;background:#163b30;padding:7px 13px;border-radius:999px}.speed-line{display:flex;align-items:baseline;gap:13px;line-height:1;margin:10px 0 15px}.speed-line>span:first-child{font-size:clamp(6rem,12vw,11rem);font-weight:850;letter-spacing:-.09em;font-variant-numeric:tabular-nums}.speed-unit{font-size:1.15rem;color:var(--cyan);font-weight:900;letter-spacing:.2em}.hero-bottom{border-top:1px solid #ffffff27;padding-top:14px;display:flex;gap:25px;align-items:center;flex-wrap:wrap}.hero-bottom>div{display:flex;flex-direction:column;gap:2px}.hero-bottom b{font-size:1.12rem}.hero-bottom .recorder-mini{margin-left:auto;flex-direction:row;align-items:center;color:var(--muted);font-size:.75rem}.drive-panel{padding:20px}.panel-index{font-size:.65rem;font-weight:850;letter-spacing:.15em;color:#65919a}.cruise-number,.battery-number{font-size:clamp(4rem,7vw,6.4rem);font-weight:850;letter-spacing:-.085em;line-height:1.1;margin-top:10px;font-variant-numeric:tabular-nums}.cruise-number{color:var(--amber2)}.battery-number{color:var(--cyan)}.battery-number small{font-size:2rem;letter-spacing:0}.cruise-caption,.battery-caption{font-size:.73rem;letter-spacing:.16em;font-weight:850;color:var(--muted)}.battery-power{font-size:1.2rem;font-weight:800;margin-top:22px}.drive-panel .power-track{margin-top:10px}.home-slot{min-width:0}.personality-slot{grid-column:span 2}.home-slot .card{height:100%;padding:18px 20px}.personality-slot .card{display:grid;grid-template-columns:1fr 1fr;column-gap:22px;align-content:start}.personality-slot .card>.label:first-child,.personality-slot .card>.controls{grid-column:1}.personality-slot .card>.rule{display:none}.personality-slot .card>.label:nth-child(4),.personality-slot .card>.follow{grid-column:2}.personality-slot .card>.label:nth-child(4){grid-row:1}.personality-slot .card>.follow{grid-row:2;margin-top:12px}.home-slot .choice{min-height:48px}.feature-slot .switch-row{padding:8px 0}.feature-slot .switch-row .sub{display:none}.feature-slot .card>.label{margin-bottom:7px}#home-trim-slot{margin-top:17px;padding-top:15px;border-top:1px solid #ffffff25}#home-trim-slot .card{background:none;border:0;padding:0}#home-trim-slot .value{font-size:1.4rem;margin:5px 0 10px}#home-trim-slot .controls{margin-top:8px!important;gap:4px}#home-trim-slot .button{padding:9px 8px;min-width:37px;flex:1}#home-trim-slot .sub{display:none}.mode-panel{grid-column:span 3}.mode-status{display:flex;gap:12px;flex-wrap:wrap;margin-top:10px}.mode-status span{flex:1 1 190px;padding:10px 12px;border:1px solid #31535c;border-radius:12px;color:var(--muted);font-size:.82rem}.mode-status b{display:block;color:var(--cyan);font-size:1rem;margin-top:3px}.mode-panel .sub{margin-top:10px}.nav-panel{grid-column:span 3;display:flex;align-items:center;gap:20px;padding:13px 20px}.nav-value{font-size:1.08rem;font-weight:850}.nav-panel .sub{margin:0 0 0 auto;text-align:right}.home-details{grid-column:span 3;background:#0d181d}.home-details summary{cursor:pointer;padding:15px 20px;font-size:.82rem;font-weight:800;letter-spacing:.08em;text-transform:uppercase;display:flex;justify-content:space-between;list-style:none}.home-details summary::-webkit-details-marker{display:none}.home-details summary span{color:var(--cyan)}.home-detail-grid{display:grid;grid-template-columns:1fr 1.3fr 1.3fr;gap:12px;padding:0 12px 12px}.home-detail-grid .card{min-height:0}.home-detail-grid #settings-audit{max-height:280px;overflow:auto}.home-detail-grid .history-item{font-size:.7rem;grid-template-columns:1fr auto;padding:6px}.home-detail-grid .history-kind{grid-column:1/-1}.home-detail-grid .count-grid{grid-template-columns:repeat(3,1fr)}.home-detail-grid .count{padding:7px}.home-detail-grid .count b{font-size:1rem}
 @media(max-width:1000px){.home-grid{grid-template-columns:1.3fr 1fr}.drive-hero{grid-column:span 2}.personality-slot{grid-column:span 2}.feature-slot{grid-column:span 2}.nav-panel,.mode-panel,.home-details{grid-column:span 2}.home-detail-grid{grid-template-columns:1fr 1fr}.home-detail-grid>.card:last-child{grid-column:span 2}}
 @media(max-width:600px){.home-grid{grid-template-columns:1fr}.drive-hero,.personality-slot,.feature-slot,.nav-panel,.mode-panel,.home-details{grid-column:span 1}.drive-hero{min-height:250px;padding:16px}.speed-line>span:first-child{font-size:6rem}.hero-bottom{gap:12px}.hero-bottom .recorder-mini{margin-left:0}.drive-panel{padding:16px}.personality-slot .card{display:block}.personality-slot .card>.rule{display:block}.personality-slot .card>.follow{margin-top:10px}.nav-panel{display:block}.nav-panel .sub{text-align:left;margin-top:5px}.home-detail-grid{grid-template-columns:1fr}.home-detail-grid>.card:last-child{grid-column:span 1}}
+/* Passive battery comparison view */
+.module-console{--mc-cyan:#7ce7df;--mc-mint:#9de6bc;--mc-coral:#ff9385;--mc-amber:#ffd18c;padding:4px 0 0}.mc-heading{display:flex;align-items:center;justify-content:space-between;gap:15px;margin-bottom:18px}.mc-kicker{font-size:.68rem;letter-spacing:.18em;font-weight:850;color:var(--mc-cyan);text-transform:uppercase}.mc-heading h2{font-size:1.55rem;letter-spacing:-.04em;margin:4px 0 0}.mc-status{border:1px solid #3e6e66;background:#173a32;color:#a6ecd0;border-radius:100px;padding:6px 11px;font-size:.68rem;font-weight:850;white-space:nowrap}.mc-status.cached{background:#3a2b17;color:var(--mc-amber);border-color:#735735}.mc-status.missing{background:#202b30;color:#a8bac0;border-color:#42535a}.mc-capacity{display:grid;grid-template-columns:minmax(0,1fr) 180px;gap:26px;padding:23px;border:1px solid #41616b;border-radius:18px;background:radial-gradient(ellipse at 40% 0,#26495188,transparent 70%),#101f25}.mc-readings{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}.mc-reading span,.mc-gap span{display:block;font-size:.64rem;color:#adbec1;letter-spacing:.13em;font-weight:850;text-transform:uppercase}.mc-reading b{font-size:clamp(1.7rem,3.5vw,2.7rem);letter-spacing:-.055em;font-variant-numeric:tabular-nums;color:var(--mc-cyan);display:block;margin-top:3px;line-height:1.2}.mc-reading:first-child b{color:var(--mc-coral)}.mc-reading:last-child b{color:var(--mc-mint)}.mc-reading b small{font-size:.75rem;letter-spacing:0;margin-left:4px;color:#b4c4c8}.mc-gap{border-left:1px solid #46616a;padding-left:24px;display:flex;flex-direction:column;justify-content:center}.mc-gap b{font-size:2.25rem;color:var(--mc-amber);letter-spacing:-.05em}.mc-gap p{font-size:.7rem;color:#acbdc1;margin:3px 0}.mc-capacity-range{grid-column:1/-1;position:relative;height:28px;margin:8px 7px 0;border-top:2px solid #45636b}.mc-range-line{position:absolute;top:-3px;height:4px;left:0;width:100%;border-radius:5px;background:linear-gradient(90deg,var(--mc-coral),var(--mc-cyan),var(--mc-mint));opacity:.75}.mc-range-mark{position:absolute;top:-7px;width:12px;height:12px;border:2px solid #152b31;background:var(--mc-cyan);border-radius:50%;transform:translateX(-50%)}.mc-range-mark.low{left:0;background:var(--mc-coral)}.mc-range-mark.high{left:100%;background:var(--mc-mint)}.mc-range-caption{font-size:.65rem;color:#a2b9c1;margin-top:10px;display:block}.mc-meta{font-size:.72rem;color:#a7b9c0;margin-top:12px}.mc-section-head{display:flex;align-items:flex-end;justify-content:space-between;gap:15px;margin:25px 0 13px}.mc-section-head h3{font-size:1.05rem;margin:0;letter-spacing:-.02em}.mc-section-head p{font-size:.72rem;color:#9eb4bb;margin:4px 0 0}.mc-legend{font-size:.66rem;color:#a8bec4;display:flex;gap:12px;align-items:center;white-space:nowrap}.mc-legend i{display:inline-block;width:7px;height:7px;background:var(--mc-cyan);border-radius:50%;margin-right:4px}.mc-legend i.coral{background:var(--mc-coral)}.mc-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}.mc-module{--tone:var(--mc-cyan);display:block;text-align:left;width:100%;background:linear-gradient(145deg,#1c3038,#12232a);border:1px solid #344f5a;border-radius:15px;color:#edf6f6;font:inherit;padding:15px;cursor:pointer;position:relative;transition:border-color .16s,background .16s;min-width:0}.mc-module:hover,.mc-module:focus-visible{border-color:var(--tone);outline:2px solid #ffffff30;outline-offset:2px}.mc-module.selected{border-color:var(--tone);box-shadow:inset 0 0 0 1px var(--tone)}.mc-module.weak{--tone:var(--mc-coral);background:radial-gradient(ellipse at 100% 0,#8a453d55,transparent 90%),#29272c;border-color:#85564f}.mc-module.wide{--tone:var(--mc-amber)}.mc-module.no-data{--tone:#8e9da3;background:repeating-linear-gradient(135deg,#17262c,#17262c 8px,#1a2a30 8px,#1a2a30 9px)}.mc-module-top{display:flex;align-items:center;justify-content:space-between;gap:6px}.mc-module-top strong{font-size:.72rem;letter-spacing:.08em;color:#cbdce0}.mc-module-top span{font-size:.58rem;font-weight:850;color:var(--tone);letter-spacing:.06em}.mc-module-voltage{font-size:1.6rem;letter-spacing:-.055em;font-weight:850;font-variant-numeric:tabular-nums;margin:10px 0 0}.mc-module-voltage small{font-size:.65rem;color:#a0b7c0;letter-spacing:0}.mc-fingerprint{display:block;width:100%;height:36px;overflow:visible;color:var(--tone);margin:4px 0}.mc-module-bottom{display:flex;justify-content:space-between;align-items:baseline;gap:6px;font-size:.63rem;color:#9fb6bf}.mc-module-bottom b{font-size:.83rem;font-variant-numeric:tabular-nums;color:var(--tone)}.mc-module-bricks{color:#809ca7;font-size:.59rem;margin-top:8px}.mc-detail{margin-top:13px;border:1px solid #52626a;border-radius:16px;background:linear-gradient(125deg,#233139,#16252c);padding:20px;display:grid;grid-template-columns:1.4fr 1fr;gap:24px}.mc-detail-title{display:flex;gap:10px;align-items:center;font-size:1rem;font-weight:850}.mc-detail-title i{height:8px;width:8px;border-radius:50%;background:var(--mc-coral)}.mc-detail-title i.normal{background:var(--mc-cyan)}.mc-detail p{font-size:.73rem;line-height:1.6;color:#a6bbc3;margin:7px 0 12px}.mc-detail-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.mc-detail-stats span{font-size:.61rem;color:#a6bbc3;text-transform:uppercase;letter-spacing:.07em}.mc-detail-stats b{display:block;font-size:1.1rem;color:#e2eded;font-variant-numeric:tabular-nums;margin-top:3px}.mc-capacity-locked{background:repeating-linear-gradient(135deg,#ffffff03,#ffffff03 7px,transparent 7px,transparent 14px);border:1px dashed #52636a;border-radius:12px;padding:15px;display:flex;flex-direction:column;justify-content:center}.mc-capacity-locked strong{font-size:.68rem;color:#c4d5db;letter-spacing:.1em}.mc-capacity-locked p{margin:7px 0 0;font-size:.7rem}.mc-footnote{font-size:.65rem;color:#8fa7b1;margin-top:12px;line-height:1.6}.mc-empty{padding:20px;border:1px dashed #48616b;border-radius:14px;color:#afc2c8;font-size:.82rem}
+@media(max-width:800px){.mc-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.mc-capacity{grid-template-columns:1fr 120px;gap:16px;padding:18px}.mc-gap{padding-left:15px}.mc-gap b{font-size:1.8rem}.mc-detail{grid-template-columns:1fr;gap:15px}.mc-legend{display:none}}
+@media(max-width:450px){.mc-capacity{grid-template-columns:1fr;padding:15px}.mc-readings{gap:10px}.mc-reading b{font-size:1.8rem}.mc-reading span{font-size:.54rem}.mc-gap{border-left:0;border-top:1px solid #46616a;padding:12px 0 0;flex-direction:row;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}.mc-gap p{width:100%}.mc-capacity-range{display:none}.mc-module{padding:12px}.mc-module-voltage{font-size:1.45rem}.mc-module-top span{font-size:.5rem}.mc-module-top strong{font-size:.64rem}.mc-section-head{align-items:flex-start}.mc-heading h2{font-size:1.35rem}.mc-status{font-size:.59rem;padding:6px 8px}.mc-detail{padding:15px}}
 </style></head><body><div class="shell">
 <header class="top"><div><div class="eyebrow">Not Auto Pilot</div><div class="brand">NAP <span>Telemetry</span></div></div><div class="connection"><span>LOW-BANDWIDTH CONSOLE · </span><b id="top-status">CONNECTING</b><div id="top-age">Waiting for comma</div></div></header>
 <nav class="tabs" aria-label="Dashboard sections">
@@ -2872,6 +2905,7 @@ body{background:radial-gradient(circle at 38% 0%,#142e36 0,#09141a 42%,#070b0f 1
  <article class="card span6"><div class="label">BMS energy registers</div><div id="bms-energy-kv"></div></article>
  <article class="card span6"><div class="label">Thermal & balance</div><div id="bms-health-kv"></div></article>
  <article class="card span12"><div style="display:flex;justify-content:space-between;gap:10px"><div class="label">96 brick voltages</div><div id="brick-average" class="pill">AVG --</div></div><div id="brick-grid" class="bricks"></div><div class="sub">Red is more than 10 mV below pack average · blue is more than 10 mV above · green is within band.</div></article>
+ <article class="card span12"><div id="module-health" aria-label="Battery capacity and module voltage map"></div></article>
  <article class="card span12"><div class="controls" style="justify-content:space-between"><div><div class="label">Battery health trend</div><div id="battery-confidence" class="sub">Saving once per minute and refreshing live</div></div><div class="controls"><button class="button health-days" data-days="7">7D</button><button class="button health-days active" data-days="30">30D</button><button class="button health-days" data-days="90">90D</button></div></div><div class="count-grid" id="battery-health-counts"></div><canvas id="battery-health-chart" class="chart tall" width="1000" height="300"></canvas><div class="chart-key"><span><i style="background:#79b8ff"></i>Nominal capacity</span><span><i style="background:#ff6f69"></i>Voltage sag</span><span><i style="background:#f4a641"></i>Cell spread</span></div><div class="sub">Capacity changes slowly and only when the BMS reports a new value. Sag and cell spread vary with load, SOC and temperature; tap their saved records in History for context.</div></article>
 </div></section>
 
@@ -2909,7 +2943,7 @@ body{background:radial-gradient(circle at 38% 0%,#142e36 0,#09141a 42%,#070b0f 1
 <section id="page-phone" class="page"><div class="grid"><article class="card span12"><div class="label">Phone navigation remote</div><div class="sub" style="margin-bottom:12px">Send and test phone guidance without leaving the telemetry application.</div><iframe class="phone-frame" src="/phone-nav" title="NAP phone navigation remote"></iframe></article></div></section>
 </main></div><div id="detail-backdrop" class="detail-backdrop" onclick="if(event.target===this)closeDetail()"><div class="detail-sheet"><div class="detail-head"><div><div id="detail-kind" class="history-kind">EVENT</div><div id="detail-title" class="value" style="font-size:1.65rem">Details</div><div id="detail-time" class="sub"></div></div><button class="button" onclick="closeDetail()">Close</button></div><div id="detail-grid" class="detail-grid"></div><div id="detail-extra"></div></div></div><div id="toast" class="toast"></div>
 <script>
-const $=id=>document.getElementById(id);let activeTab=localStorage.getItem('nap-active-tab')||'overview',state={settings:{}},pollTimer=null,historyKind=localStorage.getItem('nap-history-kind')||'all',historyData={},historyRows=[],performanceRows=[],routesLoaded=false,currentRoute=null,currentSeg=null,logData=[],batteryLogData=[],hudOn=false,healthDays=Number(localStorage.getItem('nap-health-days'))||30,perfHistoryTick=0,batteryHealthTick=0;
+const $=id=>document.getElementById(id);let activeTab=localStorage.getItem('nap-active-tab')||'overview',state={settings:{}},pollTimer=null,historyKind=localStorage.getItem('nap-history-kind')||'all',historyData={},historyRows=[],performanceRows=[],routesLoaded=false,currentRoute=null,currentSeg=null,logData=[],batteryLogData=[],hudOn=false,healthDays=Number(localStorage.getItem('nap-health-days'))||30,perfHistoryTick=0,batteryHealthTick=0,batteryHealthCache=null,nextBatteryHistoryAt=0;
 // Settings live on Home so the driving controls are always prominent.
 const settingsGrid=$('page-settings').querySelector('.grid');const settingCards=[...settingsGrid.children];$('home-personality-slot').append(settingCards[0]);$('home-feature-slot').append(settingCards[1]);$('home-trim-slot').append(settingCards[2]);$('home-audit-slot').append(settingCards[3]);$('page-settings').remove();
 const esc=v=>String(v==null?'':v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -2920,10 +2954,15 @@ function humanTime(s){s=Math.max(0,n(s));let d=Math.floor(s/86400),h=Math.floor(
 function eventDuration(s){s=Math.max(0,n(s));return s<60?s.toFixed(1)+' sec':humanTime(s)}
 function fmtClock(s){s=Math.max(0,n(s));return `${String(Math.floor(s/60)).padStart(2,'0')}:${String(Math.floor(s%60)).padStart(2,'0')}`}
 document.querySelectorAll('.tabs button').forEach(button=>button.onclick=()=>switchTab(button.dataset.tab));
-function switchTab(tab){if(!$('page-'+tab))tab='overview';activeTab=tab;localStorage.setItem('nap-active-tab',tab);document.querySelectorAll('.tabs button').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));document.querySelectorAll('.page').forEach(p=>p.classList.toggle('active',p.id==='page-'+tab));if(tab==='history')loadHistory();if(tab==='cameras')loadRoutes();if(tab==='battery')loadBatteryHealth();schedulePoll(true)}
-function schedulePoll(immediate=false){clearTimeout(pollTimer);let delay=300;if(!delay)return;pollTimer=setTimeout(async()=>{if(['energy','performance'].includes(activeTab))await loadLab(activeTab==='performance'&&perfHistoryTick++%40===0);else{await loadState(activeTab==='battery'?'battery':'summary');if(activeTab==='battery'&&batteryHealthTick++%2===0)await loadBatteryHealth()};schedulePoll()},immediate?0:delay)}
+function switchTab(tab){if(!$('page-'+tab))tab='overview';if(activeTab==='cameras'&&tab!=='cameras')suspendCamera();activeTab=tab;localStorage.setItem('nap-active-tab',tab);document.querySelectorAll('.tabs button').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));document.querySelectorAll('.page').forEach(p=>p.classList.toggle('active',p.id==='page-'+tab));if(tab==='history')loadHistory();if(tab==='cameras'){loadRoutes();resumeCamera();}if(tab==='battery')loadBatteryHealth();schedulePoll(true)}
+let pollGeneration=0;
+function schedulePoll(immediate=false){const generation=++pollGeneration;clearTimeout(pollTimer);if(document.hidden)return;pollTimer=setTimeout(async()=>{if(['energy','performance'].includes(activeTab))await loadLab(activeTab==='performance'&&perfHistoryTick++%40===0);else{await loadState(activeTab==='battery'?'battery':'summary');if(activeTab==='battery'&&performance.now()>=nextBatteryHistoryAt)await loadBatteryHealth()};if(generation===pollGeneration)schedulePoll()},immediate?0:300)}
+let suspendedCamera=null;
+function suspendCamera(){const v=$('player');if(!v||!v.getAttribute('src'))return;suspendedCamera={src:v.getAttribute('src'),time:v.currentTime||0,playing:!v.paused};v.pause();v.removeAttribute('src');v.load();}
+function resumeCamera(){if(document.hidden||activeTab!=='cameras'||!suspendedCamera)return;const p=suspendedCamera;suspendedCamera=null;const v=$('player');v.onloadedmetadata=()=>{v.onloadedmetadata=null;v.currentTime=Math.min(p.time,Number.isFinite(v.duration)?v.duration:p.time);if(p.playing)v.play().catch(()=>{});};v.src=p.src;v.load();}
+document.addEventListener('visibilitychange',()=>{if(document.hidden){++pollGeneration;clearTimeout(pollTimer);suspendCamera();}else{resumeCamera();schedulePoll(true);}});
 async function fetchJson(url,options){let response=await fetch(url,{cache:'no-store',...options});if(!response.ok)throw Error('HTTP '+response.status);return response.json()}
-async function loadState(view='summary'){try{let data=await fetchJson('/api/state?view='+view);renderState(data);if(view==='battery')renderBMS(data.bms||{});connected(true,data.ts)}catch(e){connected(false)}}
+async function loadState(view='summary'){try{let data=await fetchJson('/api/state?view='+(view==='battery'?'battery_live':view));renderState(data);if(view==='battery'){renderBMS(data.bms||{});renderBatteryLive(data);}connected(true,data.ts)}catch(e){connected(false)}}
 function connected(ok,ts){$('top-status').textContent=ok?'CONNECTED':'OFFLINE';$('top-status').className=ok?'good':'bad';$('top-age').textContent=ok&&ts?'Updated '+new Date(ts*1000).toLocaleTimeString():'No response from comma'}
 function renderState(s){state=s;let c=s.car||{},b=s.bms||{},drive=s.drive||{},lead=s.lead1||{},q=s.settings||{},health=s.health||{},power=-(n(b.pack_v)*n(b.pack_i))/1000,mph=n(c.vEgo)*2.236936;
  setText('overview-speed',Math.round(mph));setText('overview-drive',drive.active?'ENGAGED':drive.enabled?'READY':'STANDBY');setText('overview-soc',n(b.ui_soc).toFixed(1));setText('overview-power',(power>0?'+':'')+power.toFixed(1));setText('overview-range',Math.round(n(b.rated_range)));setText('overview-engaged',drive.active?'ACTIVE':'OFF');setText('overview-lead',lead.status?n(lead.dRel).toFixed(1)+' m':'None');setText('overview-cruise',n(c.vCruise)>5?Math.round(n(c.vCruise)*.621371):'--');$('overview-drive').className='hero-state '+(drive.active?'engaged':drive.enabled?'ready':'standby');setText('overview-cpu',Math.round(n(health.temp))+'°C');setText('overview-storage',n(health.storagePct).toFixed(0)+'% used');setText('overview-uptime',humanTime(health.uptime));
@@ -2936,7 +2975,54 @@ function kv(target,rows){$(target).innerHTML=rows.map(x=>`<div class="metric-row
 function renderBMS(b){let pv=n(b.pack_v),pi=n(b.pack_i),power=-(pv*pi)/1000,cells=(b.bricks||[]).map(Number).filter(v=>v>2000&&v<5000),temps=Object.values(b.temps_dict||{}).map(Number).filter(v=>v>-40&&v<120),min=cells.length?Math.min(...cells):0,max=cells.length?Math.max(...cells):0,avg=cells.length?cells.reduce((a,v)=>a+v,0)/cells.length:0,usable=n(b.usable_full,Math.max(0,n(b.nom_full)-n(b.buffer))),remain=n(b.usable_rem,Math.max(0,n(b.nom_rem)-n(b.buffer))),display=n(b.display_soc,usable?remain/usable*100:0);
  setText('bms-kw',(power>0?'+':'')+power.toFixed(1));setText('bms-pack-v',pv.toFixed(1));setText('bms-pack-i',pi.toFixed(1));setText('bms-display-soc',display.toFixed(1)+'%');setText('bms-nom-full',n(b.nom_full).toFixed(1));setText('bms-range',Math.round(n(b.rated_range)));setText('bms-max-regen',n(b.max_regen).toFixed(0));setText('bms-max-drive',n(b.max_discharge).toFixed(0));let bbFill=$('bb-fill');if(bbFill){bbFill.style.width=display.toFixed(1)+'%';bbFill.className='bb-fill '+(power<-1?'regen':power>1?'drive':'idle')}let bbPwr=$('bb-power');if(bbPwr)bbPwr.innerHTML=Math.abs(power).toFixed(1)+' <span>kW</span>';let bbSoc=$('bb-soc');if(bbSoc)bbSoc.innerHTML=display.toFixed(1)+'% Usable SOC';$('bms-regen-bar').style.width=Math.min(100,Math.max(0,-power)/Math.max(60,n(b.max_regen))*100)+'%';$('bms-drive-bar').style.width=Math.min(100,Math.max(0,power)/Math.max(160,n(b.max_discharge))*100)+'%';
  kv('bms-energy-kv',[['Raw BMS SOC',n(b.ui_soc).toFixed(1)+'%'],['Nominal remaining',n(b.nom_rem).toFixed(1)+' kWh'],['Usable full',usable.toFixed(1)+' kWh'],['Usable remaining',remain.toFixed(1)+' kWh'],['Expected remaining',n(b.expected_rem).toFixed(1)+' kWh'],['Ideal remaining',n(b.ideal_rem).toFixed(1)+' kWh'],['Energy buffer',n(b.buffer).toFixed(1)+' kWh'],['Energy to full',n(b.charge_complete).toFixed(1)+' kWh']]);let ctof=v=>v*9/5+32;kv('bms-health-kv',[['Cell range',cells.length?(min/1000).toFixed(3)+'–'+(max/1000).toFixed(3)+' V':'--'],['Cell spread',cells.length?(max-min).toFixed(1)+' mV':'--'],['Average cell',cells.length?(avg/1000).toFixed(3)+' V':'--'],['Temperature range',temps.length?ctof(Math.min(...temps)).toFixed(1)+'–'+ctof(Math.max(...temps)).toFixed(1)+' °F':'--'],['Average temperature',temps.length?ctof(temps.reduce((a,v)=>a+v,0)/temps.length).toFixed(1)+' °F':'--'],['Capacity vs 77.5 kWh',n(b.nom_full)?(n(b.nom_full)/77.5*100).toFixed(1)+'%':'--']]);setText('brick-average',cells.length?'AVG '+(avg/1000).toFixed(3)+' V':'NO CELL DATA');$('brick-grid').innerHTML=(b.bricks||Array(96).fill(0)).map(v=>{let cls=v<2000?'none':v<avg-10?'low':v>avg+10?'high':'ok';return `<div class="brick ${cls}" title="${Math.round(n(v))} mV">${v>2000?(v/1000).toFixed(2):'--'}</div>`}).join('')}
-document.querySelectorAll('.health-days').forEach(b=>b.onclick=()=>loadBatteryHealth(+b.dataset.days));async function loadBatteryHealth(days=healthDays){healthDays=days;localStorage.setItem('nap-health-days',days);document.querySelectorAll('.health-days').forEach(b=>b.classList.toggle('active',+b.dataset.days===days));try{let r=await fetchJson('/api/battery/health?days='+days);let live=(r.trend||[]).some(p=>p.live);setText('battery-confidence',`${String(r.confidence||'learning').toUpperCase()} · ${n(r.sample_count)} saved observations · ${live?'live point shown · ':''}latest saved ${stamp(r.last_observation_at)}`);$('battery-health-counts').innerHTML=[['Capacity',r.capacity_kwh==null?'Learning':n(r.capacity_kwh).toFixed(1)+' kWh'],['Retention',r.capacity_retention_pct==null?'Learning':n(r.capacity_retention_pct).toFixed(1)+'%'],['Resistance',r.resistance_mohm==null?'--':n(r.resistance_mohm).toFixed(1)+' mΩ'],['Typical spread',r.typical_cell_spread_mv==null?'--':n(r.typical_cell_spread_mv).toFixed(1)+' mV'],['Largest sag',r.largest_sag_v==null?'--':n(r.largest_sag_v).toFixed(1)+' V'],['Weak brick',r.weakest_brick==null?'--':'#'+(n(r.weakest_brick)+1)]].map(x=>`<div class="count"><b>${x[1]}</b><span>${x[0]}</span></div>`).join('');drawHealthChart('battery-health-chart',r.trend||[])}catch(e){connected(false)}}
+function renderModuleHealth(r){
+ const el=$('module-health');if(!el)return;
+ const numeric=v=>typeof v==='number'&&Number.isFinite(v);
+ const fmt=(v,d=1)=>numeric(v)?v.toFixed(d):'—';
+ const modules=Array.isArray(r.module_health)?r.module_health:[];
+ const complete=m=>m.voltage_coverage===6&&m.voltage_status==='fresh'&&numeric(m.min_brick_mv)&&numeric(m.max_brick_mv)&&numeric(m.series_voltage_v);
+ const fresh=modules.filter(complete);
+ const weakest=fresh.reduce((a,m)=>!a||m.min_brick_mv<a.min_brick_mv?m:a,null);
+ const maxSpread=Math.max(0,...fresh.map(m=>numeric(m.brick_spread_mv)?m.brick_spread_mv:0));
+ const selected=modules.find(m=>m.module_series_index===Number(el.dataset.selected))||weakest||modules[0];
+ if(selected)el.dataset.selected=selected.module_series_index;
+ const capValid=c=>c&&['cac_min_ah','cac_avg_ah','cac_max_ah'].every(k=>numeric(c[k]))&&c.cac_min_ah>0&&c.cac_min_ah<=c.cac_avg_ah&&c.cac_avg_ah<=c.cac_max_ah;
+ const live=capValid(r.cac_live),cac=live?r.cac_live:capValid(r.cac_latest_recorded)?r.cac_latest_recorded:null;
+ const range=cac?cac.cac_max_ah-cac.cac_min_ah:null;
+ const avgPosition=cac&&range>0?(cac.cac_avg_ah-cac.cac_min_ah)/range*100:50;
+ const lo=fresh.length?Math.min(...fresh.map(m=>m.min_brick_mv)):0;
+ const hi=fresh.length?Math.max(...fresh.map(m=>m.max_brick_mv)):0;
+ // Every voltage fingerprint uses the same axis. Padding handles a flat scan.
+ const padding=Math.max(2,(hi-lo)*.06),axisLo=lo-padding,axisHi=hi+padding;
+ const x=v=>10+Math.max(0,Math.min(1,(v-axisLo)/(axisHi-axisLo||1)))*180;
+ const fingerprint=m=>{if(!complete(m))return '<svg class="mc-fingerprint" viewBox="0 0 200 36" aria-hidden="true"><path d="M10 18H190" stroke="#52616a" stroke-dasharray="3 5"/></svg>';
+  let low=x(m.min_brick_mv),high=x(m.max_brick_mv),mean=x(m.series_voltage_v*1000/6);
+  return `<svg class="mc-fingerprint" viewBox="0 0 200 36" role="img" aria-label="Voltage range ${fmt(m.min_brick_mv/1000,3)} to ${fmt(m.max_brick_mv/1000,3)} volts"><path d="M10 18H190" stroke="#58717b" stroke-width="2" opacity=".5"/><path d="M${low} 18H${high}" stroke="currentColor" stroke-width="8" stroke-linecap="round" opacity=".38"/><path d="M${low} 11V25M${high} 11V25" stroke="currentColor" stroke-width="2"/><circle cx="${mean}" cy="18" r="4" fill="currentColor" stroke="#183039" stroke-width="2"/></svg>`;
+ };
+ el.className='module-console';
+ el.innerHTML=`<div class="mc-heading"><div><div class="mc-kicker">Battery intelligence</div><h2>Capacity & balance</h2></div><span class="mc-status ${live?'':cac?'cached':'missing'}">${live?'● LIVE CAC':cac?'LAST RECORDED':'CAC UNAVAILABLE'}</span></div>
+ <div class="mc-capacity"><div class="mc-readings">${[['Minimum','cac_min_ah'],['Average','cac_avg_ah'],['Maximum','cac_max_ah']].map(([label,key])=>`<div class="mc-reading"><span>Pack CAC · ${label}</span><b>${fmt(cac?.[key])}<small>Ah</small></b></div>`).join('')}</div><div class="mc-gap"><span>Capacity spread</span><b>${fmt(range)} <small style="font-size:.75rem;letter-spacing:0">Ah</small></b><p>Difference between strongest<br>and weakest brick CAC</p></div>${cac?`<div class="mc-capacity-range" role="img" aria-label="Pack CAC minimum ${fmt(cac.cac_min_ah)}, average ${fmt(cac.cac_avg_ah)}, maximum ${fmt(cac.cac_max_ah)} amp hours"><div class="mc-range-line"></div><i class="mc-range-mark low"></i><i class="mc-range-mark" style="left:${avgPosition}%"></i><i class="mc-range-mark high"></i><span class="mc-range-caption">Minimum → maximum · dot marks the average · not a state-of-health percentage</span></div>`:''}</div>
+ <div class="mc-meta">${cac?`${live?'Received':'Historical observation'} ${esc(stamp(cac.cac_observed_at))}${live?'':' · No fresh CAC reading'}`:'Waiting for a verified pack CAC broadcast. Missing readings are not zero.'}</div>
+ <div class="mc-section-head"><div><h3>16-group voltage map</h3><p>Tap a group to inspect it · ${fresh.length}/16 complete groups</p></div><div class="mc-legend"><span><i></i>Voltage range</span><span><i class="coral"></i>Lowest brick</span></div></div>
+ <div class="mc-grid">${modules.map(m=>{const valid=complete(m),weak=weakest===m,wide=valid&&maxSpread>0&&m.brick_spread_mv>=maxSpread*.4&&!weak;return `<button type="button" class="mc-module ${weak?'weak':wide?'wide':''} ${selected===m?'selected':''} ${valid?'':'no-data'}" data-module="${m.module_series_index}" aria-pressed="${selected===m}" aria-label="Series group ${m.module_series_index}, ${valid?fmt(m.series_voltage_v,3)+' volts, spread '+fmt(m.brick_spread_mv)+' millivolts':'incomplete or stale voltage data'}${weak?', contains lowest voltage brick':''}"><div class="mc-module-top"><strong>GROUP ${String(m.module_series_index).padStart(2,'0')}</strong><span>${weak?'LOWEST BRICK':valid?'● '+m.voltage_coverage+'/6':'NO FRESH SCAN'}</span></div><div class="mc-module-voltage">${valid?fmt(m.series_voltage_v,3):'—'} <small>V</small></div>${fingerprint(m)}<div class="mc-module-bottom"><span>Brick spread</span><b>${valid?fmt(m.brick_spread_mv)+' mV':'—'}</b></div><div class="mc-module-bricks">Brick indices ${m.brick_indices?.[0]??'—'}–${m.brick_indices?.[5]??'—'}</div></button>`}).join('')}</div>
+ ${selected?`<div class="mc-detail"><div><div class="mc-detail-title"><i class="${selected===weakest?'':'normal'}"></i>Group ${String(selected.module_series_index).padStart(2,'0')} · ${selected===weakest?'lowest voltage brick':'selected group'}</div><p>${complete(selected)?`Weakest voltage: brick index ${selected.weakest_voltage_brick_index} · ${selected.voltage_coverage}/6 covered<br>Scan ${esc(stamp(selected.voltage_observed_at_oldest))}`:'This group has missing or stale readings. A complete fresh scan is required.'}</p><div class="mc-detail-stats">${[['Minimum',complete(selected)?selected.min_brick_mv/1000:null],['Average',complete(selected)?selected.series_voltage_v/6:null],['Maximum',complete(selected)?selected.max_brick_mv/1000:null]].map(([label,value])=>`<div><span>${label} brick</span><b>${fmt(value,3)} <small>V</small></b></div>`).join('')}</div></div><div class="mc-capacity-locked"><strong>MODULE CAC · NOT AVAILABLE</strong><p>Pack capacity is shown above. Individual brick capacity is not verified, so this group has no capacity estimate.</p></div></div>`:'<div class="mc-empty">Waiting for module voltage coverage.</div>'}
+ <div class="mc-footnote">All voltage ranges share one scale${fresh.length?`: ${fmt(axisLo/1000,3)}–${fmt(axisHi/1000,3)} V`:''}. Colors compare the current scan; they are not a health diagnosis.<br>Groups are six consecutive series bricks, not a verified physical pack layout. Brick indices start at 0. Readings form a rolling scan.</div>`;
+ el.onclick=event=>{const button=event.target.closest('[data-module]');if(!button||!el.contains(button))return;el.dataset.selected=button.dataset.module;renderModuleHealth(r);el.querySelector(`[data-module="${button.dataset.module}"]`)?.focus({preventScroll:true});};
+}
+function renderBatteryLive(data){
+ const packed=data.module_voltage;let groups=[];
+ if(packed&&Array.isArray(packed.columns)&&Array.isArray(packed.rows))groups=packed.rows.map((row,i)=>({...Object.fromEntries(packed.columns.map((k,j)=>[k,row[j]])),module_series_index:i+1,brick_indices:Array.from({length:6},(_,j)=>i*6+j)}));
+ const r=batteryHealthCache||{};
+ if(data.cac_live)r.cac_latest_recorded=data.cac_live;
+ renderModuleHealth({...r,cac_live:data.cac_live||null,module_health:groups});
+ if(batteryHealthCache){
+  const b=data.bms||{},cells=(b.bricks||[]).filter(v=>typeof v==='number'&&v>2000&&v<5000);
+  const points=(r.trend||[]).filter(p=>!p.live);
+  points.push({t:data.ts,capacity:b.nom_full,spread:cells.length?Math.max(...cells)-Math.min(...cells):null,resistance:null,sag:null,temp:null,live:true});
+  drawHealthChart('battery-health-chart',points);
+ }
+}
+document.querySelectorAll('.health-days').forEach(b=>b.onclick=()=>loadBatteryHealth(+b.dataset.days));async function loadBatteryHealth(days=healthDays){nextBatteryHistoryAt=performance.now()+60000;healthDays=days;localStorage.setItem('nap-health-days',days);document.querySelectorAll('.health-days').forEach(b=>b.classList.toggle('active',+b.dataset.days===days));try{let r=await fetchJson('/api/battery/health?days='+days);batteryHealthCache=r;let live=(r.trend||[]).some(p=>p.live);setText('battery-confidence',`${String(r.confidence||'learning').toUpperCase()} · ${n(r.sample_count)} saved observations · ${live?'live point shown · ':''}latest saved ${stamp(r.last_observation_at)}`);$('battery-health-counts').innerHTML=[['Capacity',r.capacity_kwh==null?'Learning':n(r.capacity_kwh).toFixed(1)+' kWh'],['Retention',r.capacity_retention_pct==null?'Learning':n(r.capacity_retention_pct).toFixed(1)+'%'],['Resistance',r.resistance_mohm==null?'--':n(r.resistance_mohm).toFixed(1)+' mΩ'],['Typical spread',r.typical_cell_spread_mv==null?'--':n(r.typical_cell_spread_mv).toFixed(1)+' mV'],['Largest sag',r.largest_sag_v==null?'--':n(r.largest_sag_v).toFixed(1)+' V'],['Weak brick',r.weakest_brick==null?'--':'#'+(n(r.weakest_brick)+1)]].map(x=>`<div class="count"><b>${x[1]}</b><span>${x[0]}</span></div>`).join('');renderModuleHealth(r);drawHealthChart('battery-health-chart',r.trend||[])}catch(e){nextBatteryHistoryAt=performance.now()+5000;connected(false)}}
 async function loadLab(history=false){try{let d=await fetchJson('/api/lab/state'+(history?'?history=1':''));renderLab(d);renderDiagnostics({recorder:d.recorder,database:d.database})}catch(e){toast('Analytics unavailable',true)}}
 function renderLab(d){let live=d.live||{},trip=d.trip||{},energy=d.energy||{},regen=d.regen,charge=d.charge||d.last_charge,power=n(energy.power_kw),miles=n(trip.distance_m)*.000621371,wh=miles>.05?n(trip.energy_kwh)*1000/miles:null;setText('energy-power',(power>0?'+':'')+power.toFixed(1)+' kW');setText('energy-direction',power>1?'Driving':power<-1?'Charging / regen':'Idle');setText('energy-distance',miles.toFixed(1)+' mi');setText('energy-efficiency',wh==null?'Waiting for distance':Math.round(wh)+' Wh/mi');setText('energy-regen',n(energy.regen_kw).toFixed(1)+' kW');setText('energy-regen-state',regen?n(regen.energy_recovered_kwh).toFixed(3)+' kWh this event':'No regen event');renderMeters(d.trip_meters||{});drawEnergy(d.battery_minute||[]);setText('charge-status',d.charge?'Charging now':charge?'Last session':'Waiting');setText('charge-detail',charge?`${n(charge.energy_added_kwh).toFixed(2)} kWh · ${n(charge.peak_kw).toFixed(0)} kW peak`:'Sustained stationary charging is logged after ten seconds.');drawCharge(charge&&charge.curve||[]);setText('perf-speed',Math.round(n(live.speed_mph)));setText('perf-g',n(live.accel_g).toFixed(3));let run=live.drag||d.last_run,m=run&&run.milestones_s||{};setText('perf-chip',live.drag?'RECORDING':run?'LAST RUN':'READY');setText('perf-last',run?`${String(run.kind||'run').toUpperCase()} · ${runResult(run)} · peak ${n(run.peak_accel_g).toFixed(2)} G`:'Automatic recording remains active on the comma.');let keys=['0-10','0-30','0-60','0-100','1/8-mile','1/4-mile'];$('perf-milestones').innerHTML=keys.map(k=>`<div class="count"><b>${m[k]==null?'--':n(m[k]).toFixed(2)+' s'}</b><span>${k}</span></div>`).join('');if(Array.isArray(d.recent_runs))renderPerformance(d.recent_runs)}
 function renderMeters(meters){$('trip-meters').innerHTML=['A','B','SHIFT'].map(name=>{let m=meters[name]||{},mi=n(m.distance_m)*.000621371,eff=mi>.05?n(m.net_kwh)*1000/mi:0;return `<div class="card span4"><div style="display:flex;justify-content:space-between"><b>${name==='SHIFT'?'WORK SHIFT':'TRIP '+name}</b><span class="pill ${m.enabled?'live':''}">${m.enabled?'RUNNING':'PAUSED'}</span></div><div class="value">${mi.toFixed(1)} mi</div><div class="sub">${Math.round(eff)} Wh/mi · ${n(m.regen_kwh).toFixed(2)} kWh regen · ${humanTime(m.elapsed_s)}</div><div class="controls" style="margin-top:12px"><button class="button" onclick="tripAction('${name}','toggle')">Start / pause</button><button class="button" onclick="tripAction('${name}','reset')">Reset + log</button></div></div>`}).join('')}
@@ -3056,7 +3142,10 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self,*a): pass
     def send_json(self, o, status=200):
         b = json.dumps(o, separators=(",", ":")).encode()
+        b, zipped = compressed_body(b, self.headers.get("Accept-Encoding", ""))
         self.send_response(status); self.send_header("Content-Type", "application/json")
+        self.send_header("Vary", "Accept-Encoding")
+        if zipped: self.send_header("Content-Encoding", "gzip")
         self.send_header("Cache-Control", "no-cache, no-store"); self.send_header("Content-Length", str(len(b)))
         self.end_headers(); self.wfile.write(b)
     def send_bytes(self, body, content_type, filename=None, status=200):
@@ -3103,9 +3192,11 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 REPLAY_LOCK.release()
         if p in ("/", "/index.html"):
-            b = DASHBOARD_HTML.encode()
+            b, zipped = compressed_body(DASHBOARD_HTML.encode(), self.headers.get("Accept-Encoding", ""))
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Vary", "Accept-Encoding")
+            if zipped: self.send_header("Content-Encoding", "gzip")
             self.send_header("Cache-Control", "no-cache, no-store")
             self.send_header("Content-Length", str(len(b)))
             self.end_headers()
@@ -3321,7 +3412,7 @@ def init_globals():
     SETTINGS_STORE = SqliteStore(HISTORY_DB, "settings")
     RECORDER = TelemetryRecorder()
     HISTORY_STORES = {
-        "performance": RUN_STORE, "regen": REGEN_STORE, "battery": BATTERY_STORE,
+        "performance": RUN_STORE, "regen": REGEN_STORE, "battery": BATTERY_STORE, "cac": SqliteStore(HISTORY_DB, "cac"),
         "efficiency": TRIP_STORE, "charging": CHARGE_STORE, "settings": SETTINGS_STORE,
     }
 

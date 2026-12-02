@@ -1,4 +1,5 @@
 """Bounded read-only assistant telemetry; source age is never HTTP response age."""
+from server.nap_bms_cac import module_health, fresh_cac, CAC_MAX_AGE_S
 import copy
 import math
 import time
@@ -49,7 +50,7 @@ def telemetry_view(state, now=None, wall=None):
     bms = result['bms']; battery = {}
     def reading(field):
         meta = stamps.get(field, {})
-        out = freshness(meta.get('mono'), 5 if field in ('pack_v','pack_i') else 30, now, wall)
+        out = freshness(meta.get('mono'), CAC_MAX_AGE_S if field.startswith('cac_') else 5 if field in ('pack_v','pack_i') else 30, now, wall)
         return out
     for field in list(bms):
         if field in ('bricks','temps_dict','min_v','max_v','min_t','max_t'):
@@ -78,4 +79,6 @@ def telemetry_view(state, now=None, wall=None):
                      description='Net battery power; pack inflow alone does not distinguish external charging from regeneration or measure charger input.',
                      freshness=battery['pack_i'])
     result['battery_power'] = power
+    result['battery_cac'] = fresh_cac(state.get('bms', {}), wall) or None
+    result['module_health'] = module_health(state, now, wall)
     return result

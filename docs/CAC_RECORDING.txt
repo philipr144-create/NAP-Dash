@@ -1,0 +1,67 @@
+Passive CAC and module-health recording
+
+The receiver decodes legacy 0x7E2 page 0 on bus 1. CAC average, minimum
+and maximum are unsigned little-endian 12-bit fields at bits 8, 20 and 32,
+with scale 0.1 Ah. Invalid lengths/pages, sentinel values, zero capacity
+and unordered extrema are rejected. Receive timestamps are retained.
+
+The freshness window is 180 seconds, based on passive observation of this
+vehicle's debug-page cycle. Dedicated CAC history records each fresh
+observation once; existing minute battery snapshots also include fresh CAC.
+Latest recorded CAC is distinct from live CAC. Old database rows are preserved.
+CAC and battery history each retain their 150,000-observation bounds; neither
+is an unlimited archive. Existing exports and assistant history reads apply.
+
+Module voltage is presented as sixteen sequential six-brick series groups.
+Each group reports coverage, oldest/newest timestamps, total voltage, extrema,
+spread and weakest voltage brick index. Only complete groups with six fresh
+readings get numerical totals. Indexing starts at zero. Group numbering is not
+verified physical module numbering. Stored arrays include explicit column names
+to avoid storing large repeated field names for every group every minute.
+
+Individual CAC for all 96 bricks, min/max CAC brick-ID bit layouts, physical
+module numbering and temperature mapping remain unverified. The module_cac
+helper is tested but is not connected to an individual-CAC source. Module CAC
+coverage therefore stays zero and capacity fields stay null. Pack extrema are
+never distributed into artificial brick readings. Unsupported module temperature,
+resistance and load sag fields also stay null.
+
+A complete brick-voltage sweep takes seconds, so a rolling group total is not
+an instantaneous load measurement. Qualified module resistance/sag needs verified
+mapping and synchronized current/voltage samples. Existing pack estimates have
+not been upgraded or recertified by this change.
+
+Source evidence:
+https://github.com/dalathegreat/Battery-Emulator/blob/0aa99a7931270c9684dcec8e6961422f3ccc3a5f/Software/src/battery/TESLA-LEGACY-BATTERY.cpp
+This community implementation corroborates the page-0 receive layout; it is not
+a Tesla-published CAN specification. Its transmit routines are not used.
+
+https://www.voltdecode.cloud/
+Its legacy-S/X example demonstrates individual CAC from raw CAN logs but does
+not publish the decoder layout. No owner logs were uploaded. It is not established
+that this car fails to broadcast individual CAC; the unresolved issue is verified
+interpretation and mapping, not proof of absent data.
+
+https://www.scanmytesla.com/changelog-2-0
+Documents CAC and corrected Model S CAC brick IDs without the required bit layout.
+
+https://service.tesla.com/docs/ServiceBulletins/External/CD/CD-21-16-003_Retrieving_HV_Battery_Vitals_R2.pdf
+Documents pack CAC min/average in the HV Battery Vitals readout. No verified
+no-transmit supported acquisition path for all individual CACs was established
+for the installed Comma setup. Active diagnostic reads would still transmit CAN
+and are excluded from this implementation.
+
+Validation:
+Eight unit/integration tests cover measured and malformed frames, sentinel values,
+freshness/future times, missing/NaN bricks, real SQLite recording, deduplication,
+health API and assistant freshness. Two integration tests additionally run against
+the patched deployment source. Eight existing read-API tests pass. Python and
+embedded JavaScript syntax checks pass. Live reception and saved records were
+verified separately. No road or vehicle-control validation is claimed.
+
+Deployment used a minimal overlay on the newer running dashboard rather than
+replacing it with an older repository checkpoint. A source backup was retained.
+The offroad manager needed a restart because it preimports and forks the dashboard
+module. Existing vehicle-control source, settings, firmware and protections were
+not changed; no CAN transmissions or diagnostic requests were introduced.
+Detailed vehicle observations and deployment evidence belong in the local report.
