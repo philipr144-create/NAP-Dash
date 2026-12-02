@@ -8,6 +8,7 @@ from server.nap_control_diagnostics import ControlDiagnostics
 from server.nap_turn_diagnostics import TurnDiagnostics
 from server.nap_driving_evidence import DrivingEvidence
 from server.nap_bms_hires import BMS_HIRES  # NAP_BMS_HIRES_V1
+from server.nap_bms_cac import decode_cac, fresh_cac
 from server.nap_recorded_diagnostics import replay as replay_recorded, REPLAY_LOCK, replay_path_flag
 
 SENTRY = None
@@ -832,6 +833,7 @@ class TelemetryRecorder:
             "min_cell_index": bms.get("bricks", []).index(min(cells)) if cells else None,
             "max_discharge": num(bms.get("max_discharge")), "max_regen": num(bms.get("max_regen")),
             "resting": abs(power_kw) < 2 and speed < .2,
+            **fresh_cac(bms, time.time()),
         })
         self.last_health_sample = now
         if now - self.last_snapshot < 60:
@@ -859,6 +861,7 @@ class TelemetryRecorder:
             "max_discharge_kw": round(max(valid("max_discharge") or [0]), 1),
             "max_regen_kw": round(max(valid("max_regen") or [0]), 1),
             "sample_count": len(rows), "resistance_samples": len(resistances),
+            **fresh_cac(latest, time.time()),
         }
         BATTERY_STORE.append(record)
         self.health_window = []
@@ -966,14 +969,16 @@ def battery_health_report(days=30):
         if idx is not None:
             weakest_counts[str(idx)] = weakest_counts.get(str(idx), 0) + 1
     weakest = max(weakest_counts, key=weakest_counts.get) if weakest_counts else None
-    trend = [{"t": row.get("recorded_at"), "capacity": row.get("nom_full_kwh"), "resistance": row.get("resistance_mohm"), "spread": row.get("cell_spread_mv"), "sag": row.get("voltage_sag_v"), "temp": row.get("pack_temp_c")} for row in rows]
+    trend = [{"t": row.get("recorded_at"), "capacity": row.get("nom_full_kwh"), "resistance": row.get("resistance_mohm"), "spread": row.get("cell_spread_mv"), "sag": row.get("voltage_sag_v"), "temp": row.get("pack_temp_c"), **{k: row.get(k) for k in ("cac_min_ah", "cac_avg_ah", "cac_max_ah", "cac_spread_ah", "cac_observed_at")}} for row in rows]
     live_bms = STATE.get("bms", {})
+    cac_live = fresh_cac(live_bms, time.time())
+    cac_latest = next(({k: row.get(k) for k in ("cac_min_ah", "cac_avg_ah", "cac_max_ah", "cac_spread_ah", "cac_observed_at")} for row in reversed(rows) if row.get("cac_min_ah") is not None and row.get("cac_observed_at") is not None), None)
     live_cells = [num(v) for v in live_bms.get("bricks", []) if 2000 < num(v) < 5000]
     if live and (not trend or time.time() - num(trend[-1].get("t")) > 10):
         trend.append({
             "t": time.time(), "capacity": live, "resistance": None,
             "spread": round(max(live_cells) - min(live_cells), 1) if live_cells else None,
-            "sag": None, "temp": num(live_bms.get("max_t")) or None, "live": True,
+            "sag": None, "temp": num(live_bms.get("max_t")) or None, "live": True, **cac_live,
         })
     return {
         "days": days, "sample_count": len(rows), "qualified_sample_count": len(qualified),
@@ -991,6 +996,7 @@ def battery_health_report(days=30):
         "weakest_brick": safe_int(weakest, -1) if weakest is not None else None,
         "peak_discharge_kw": round(max(values("peak_discharge_kw") or [0]), 1),
         "peak_regen_kw": round(max(values("peak_regen_kw") or [0]), 1),
+        "cac_live": cac_live or None, "cac_latest_recorded": cac_latest,
         "trend": trend,
     }
 
@@ -1494,6 +1500,13 @@ def telemetry():
                                     STATE["bms"]["rated_range"] = val
                                     mark_battery(STATE, ("rated_range",), can_batch_ns / 1e9, addr, msg.src)
                                 
+                            elif addr == 0x7E2 and msg.src == 1:
+                                cac = decode_cac(d)
+                                if cac is not None:
+                                    cac['cac_observed_at'] = time.time() - (time.monotonic() - can_batch_ns / 1e9)
+                                    STATE['bms'].update(cac)
+                                    mark_battery(STATE, tuple(cac), can_batch_ns / 1e9, addr, msg.src)
+
                             elif addr == 0x6F2 and len(d) >= 8:
                                 mux = d[0]
                                 if mux <= 31 and d[1:8] != b"\xff" * 7:
