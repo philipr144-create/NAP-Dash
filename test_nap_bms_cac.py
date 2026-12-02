@@ -13,7 +13,7 @@ class TestCAC(unittest.TestCase):
     def test_freshness(self):
         snapshot = dict(decode_cac(frame()), cac_observed_at=100)
         self.assertEqual(fresh_cac(snapshot, 125), snapshot)
-        for now in (99, 131):
+        for now in (99, 281):
             self.assertEqual(fresh_cac(snapshot, now), {})
         self.assertEqual(fresh_cac({}, 100), {})
         self.assertEqual(fresh_cac(dict(snapshot, cac_spread_ah=0), 100), {})
@@ -31,6 +31,32 @@ class TestCAC(unittest.TestCase):
         self.assertEqual(result[15]["limiting_cac_ah"], 210.0)
         with self.assertRaises(ValueError):
             module_cac([210.0]*95)
+
+
+class TestModuleHealth(unittest.TestCase):
+    def test_measured_frame(self):
+        self.assertEqual(decode_cac(bytes.fromhex('00ec3771dd082a36')),
+                         {'cac_min_ah':181.1,'cac_avg_ah':202.8,'cac_max_ah':226.9,'cac_spread_ah':45.8})
+
+    def test_voltage_coverage_and_missing_sources(self):
+        from nap_bms_cac import module_health
+        state={'bms':{'bricks':[3700.0]*96}, '_assistant_battery_stamps':{
+            'brick_'+str(i):{'mono':100} for i in range(96)}}
+        state['bms']['bricks'][54]=3600
+        groups=module_health(state,102,1002)
+        self.assertEqual(len(groups),16)
+        self.assertEqual(groups[9]['series_voltage_v'],22.1)
+        self.assertEqual(groups[9]['weakest_voltage_brick_index'],54)
+        self.assertEqual(groups[9]['voltage_observed_at_oldest'],1000)
+        self.assertIsNone(groups[9]['limiting_cac_ah'])
+        self.assertFalse(groups[9]['physical_mapping_verified'])
+        for g in module_health(state,106,1006):
+            self.assertEqual(g['voltage_coverage'],0)
+            self.assertIsNone(g['series_voltage_v'])
+        del state['_assistant_battery_stamps']['brick_55']
+        self.assertIsNone(module_health(state,102,1002)[9]['series_voltage_v'])
+        state['bms']['bricks'][0]=float('nan')
+        self.assertEqual(module_health(state,102,1002)[0]['voltage_coverage'],5)
 
 if __name__ == "__main__":
     unittest.main()

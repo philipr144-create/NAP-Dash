@@ -6,7 +6,8 @@ No CAN transmission, diagnostic requests, or synthetic CAC estimates.
 import math
 
 CAC_KEYS = ("cac_min_ah", "cac_avg_ah", "cac_max_ah", "cac_spread_ah", "cac_observed_at")
-CAC_MAX_AGE_S = 30.0
+# Two passive page-0 observations were 158.004 s apart on this car.
+CAC_MAX_AGE_S = 180.0
 
 
 def decode_cac(data):
@@ -61,3 +62,49 @@ def module_cac(brick_cac_ah):
                           weakest_brick_index=i*6+values.index(low))
         modules.append(result)
     return modules
+
+
+def module_health(state, mono=None, wall=None):
+    """Six consecutive series positions, NOT verified physical module numbers.
+
+    CAC/temperature mapping and aligned load pairs are not established. Keep
+    those fields null rather than assigning pack extrema to individual modules.
+    """
+    import time
+    mono = time.monotonic() if mono is None else mono
+    wall = time.time() if wall is None else wall
+    bms = state.get('bms', {})
+    stamps = state.get('_assistant_battery_stamps', {})
+    bricks = bms.get('bricks', [])
+    result = []
+    for group in range(16):
+        indices = list(range(group * 6, group * 6 + 6))
+        values = []
+        times = []
+        for i in indices:
+            value = bricks[i] if i < len(bricks) else None
+            stamp = stamps.get('brick_' + str(i), {}).get('mono')
+            if (type(value) in (int, float) and math.isfinite(value)
+                    and 2000 < value < 5000 and type(stamp) in (int, float)
+                    and math.isfinite(stamp) and 0 <= mono - stamp <= 5):
+                values.append((i, value)); times.append(wall - (mono - stamp))
+        complete = len(values) == 6
+        low = min(values, key=lambda x: x[1]) if complete else None
+        result.append({
+            'module_series_index': group + 1, 'brick_indices': indices,
+            'physical_mapping_verified': False,
+            'voltage_coverage': len(values), 'voltage_status': 'fresh' if complete else 'missing_or_stale',
+            'voltage_observed_at_oldest': min(times) if times else None,
+            'voltage_observed_at_newest': max(times) if times else None,
+            'series_voltage_v': round(sum(v for _, v in values)/1000, 5) if complete else None,
+            'min_brick_mv': low[1] if complete else None,
+            'max_brick_mv': max(v for _, v in values) if complete else None,
+            'brick_spread_mv': round(max(v for _, v in values)-low[1], 3) if complete else None,
+            'weakest_voltage_brick_index': low[0] if complete else None,
+            'cac_status': 'unavailable_unverified_source', 'cac_coverage': 0,
+            'limiting_cac_ah': None, 'avg_cac_ah': None, 'max_cac_ah': None,
+            'cac_spread_ah': None, 'weakest_cac_brick_index': None,
+            'cac_observed_at': None, 'temperature_c': None,
+            'resistance_mohm': None, 'load_sag_v': None,
+        })
+    return result

@@ -1,0 +1,92 @@
+CAC recording validation — 2026-12-01 America/Chicago
+
+Implemented:
+- Passive bus-1 0x7E2 page-0 CAC average/minimum/maximum: little-endian
+  12-bit fields at bits 8/20/32, scale 0.1 Ah. Reject incomplete, sentinel,
+  zero and unordered values. No CAN requests or transmissions.
+- Receive timestamp, 180-second freshness, dedicated deduplicated CAC history
+  plus existing minute battery snapshots; last historical CAC stays separately
+  labeled when live data is stale. Database schema and old rows are preserved.
+- Sixteen sequential groups of six voltage bricks, fresh coverage, oldest/newest
+  source times, total series voltage, min/max/spread and weakest voltage index.
+  API labels physical mapping unverified. Brick indices are zero-based.
+- Compact module-voltage history arrays with explicit column names, about 1–2 KB
+  per minute depending on numeric precision; live detailed API includes nulls
+  and reasons for unsupported fields. CAC history limit is 150,000 observations;
+  existing battery history retains its 150,000-row bound. These are bounded
+  retained records, not an unlimited archive. Existing export/read APIs expose them.
+- Dashboard health card has pack CAC, last saved reading and all 16 series groups;
+  assistant telemetry includes battery_cac and module_health.
+
+Verified evidence:
+- Independent decoder implementation:
+  https://github.com/dalathegreat/Battery-Emulator/blob/0aa99a7931270c9684dcec8e6961422f3ccc3a5f/Software/src/battery/TESLA-LEGACY-BATTERY.cpp
+  handle_incoming_can_frame case 0x7E2. This is community implementation evidence,
+  not a Tesla-published CAN specification. Only its receive layout is used.
+- Passive live bus-1 payload 00ec3771dd082a36 yields min 181.1, average 202.8,
+  max 226.9, spread 45.8 Ah. Later payload 00ec3771dd282a36 gives the same CAC.
+  Page-0 observations at monotonic 29572.803957831 and 29730.807845422 seconds:
+  158.003887591-second gap. This invalidates the draft's 30-second freshness
+  assumption. 180 seconds tolerates the measured cycle; a delayed/missing cycle
+  explicitly becomes stale. Assistant scalar freshness uses the same limit.
+- Retained rlog segment 0000054a--435b14e0c7--8 contains the same page-0 payload.
+  Clock anchor (mono 24936.064668034, Unix 1796184440.099437) establishes its
+  original Unix timestamp 1796184446.81613. Recovered as a separate CAC record
+  with raw frame, segment, monotonic time, clock anchor and original timestamp.
+- A read-only scan of every retained battery payload found zero rows containing
+  'cac' before deployment. Three selected retained rlogs were examined; this
+  was not an exhaustive scan of every retained CAN segment.
+
+Unresolved source limitations:
+- All 96 individual CACs and min/max CAC brick-ID bit layouts remain unverified.
+  No per-brick values have been decoded, inferred from pack extrema or fabricated.
+  module_cac is a tested grouping helper, not a connected per-brick data source.
+  Consequently every module's CAC coverage is zero and capacity fields are null.
+- The passive capture has many debug pages. Their existence and plausible bytes
+  do not establish an individual-CAC mapping. It is NOT established that the car
+  fails to broadcast per-brick CAC. A verified decoder/firmware map and comparison
+  against a known scan are still needed.
+- VoltDecode's own legacy-S/X example displays per-brick CAC from raw powertrain
+  logs, but its public site supplies no bit layout. No owner logs were uploaded:
+  https://www.voltdecode.cloud/
+- Scan My Tesla documents CAC and corrected Model S CAC brick IDs, but does not
+  publicly document the required layout:
+  https://www.scanmytesla.com/changelog-2-0
+- Tesla's HV Battery Vitals readout documents pack CAC min/average, not a supported
+  acquisition interface for all 96 values in this installed Comma setup:
+  https://service.tesla.com/docs/ServiceBulletins/External/CD/CD-21-16-003_Retrieving_HV_Battery_Vitals_R2.pdf
+  No verified no-transmit diagnostic acquisition path for individual CAC was found.
+  Active diagnostic reads would still transmit CAN and were not introduced.
+- Physical module numbering and the two-temperature-sensor/module mapping have
+  not been verified on this pack. Raw pack temperatures remain available through
+  existing telemetry. New module temperatures remain null.
+- A 96-brick voltage sweep takes about 3.2 seconds. The new group totals are
+  timestamped rolling observations, not simultaneous pack samples. Qualified
+  module resistance/load sag requires synchronized load/voltage pairs, and is
+  not calculated here. Existing pack estimates are preserved, not upgraded or
+  recertified by this work.
+
+Deployment:
+- Openpilot-preap remains main at 9f4a8c206bee3cfe94b6f4accb788b7add0b0f8e.
+- NAP-Dash repository main: a03e861ed2ad2330875e79a92e5ee46f5f41e7c2.
+  The device's /data/NAP-Dash checkout is older, 896fc85d48276f146b3245f77ec6d8c1d2fccbff.
+  Active /data/server/server_v21.py has additional display/transport changes.
+  Applied only the telemetry delta to that deployed source, retaining those changes.
+- Original deployed server SHA256:
+  2a38aae76b6dcc08861b91f7f72eb38c519998906da4f75f1203550759e8e0c1
+- Source backup: /data/server/backups/cac-20261202T053004Z
+- First dashboard-only restart failed to activate because the manager preimports
+  and forks the module; the source health guard rolled back. Offroad manager
+  restart subsequently activated the overlay. One launch-path failure was corrected
+  by supplying PYTHONPATH=/data/openpilot:/data/pythonpath. No control source,
+  settings, protections, firmware or CAN transmission logic changed.
+
+Validation:
+- 8 unit/integration tests cover measured frame, malformed/sentinel data, temporal
+  expiry/future times, partial groups, NaNs, real SQLite recording, deduplication,
+  health API and assistant freshness. The 2 integration tests also pass against
+  the patched deployed server source. Existing read-API suite: 8 tests pass.
+- Python compilation and embedded JavaScript syntax checks pass.
+- Deployed health and assistant endpoints return 16 groups, all 96 voltage
+  positions covered. Live CAC and persistence are checked separately after the
+  next page-0 cycle. No road/control validation is claimed.

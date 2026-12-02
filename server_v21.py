@@ -8,7 +8,7 @@ from server.nap_control_diagnostics import ControlDiagnostics
 from server.nap_turn_diagnostics import TurnDiagnostics
 from server.nap_driving_evidence import DrivingEvidence
 from server.nap_bms_hires import BMS_HIRES  # NAP_BMS_HIRES_V1
-from server.nap_bms_cac import decode_cac, fresh_cac
+from server.nap_bms_cac import decode_cac, fresh_cac, module_health
 from server.nap_recorded_diagnostics import replay as replay_recorded, REPLAY_LOCK, replay_path_flag
 
 SENTRY = None
@@ -152,7 +152,7 @@ def lead_dict(lead):
 class HistoryDatabase:
     """Bounded SQLite history with non-blocking telemetry writes and diagnostics."""
     LIMITS = {
-        "performance": 5000, "regen": 10000, "battery": 150000,
+        "performance": 5000, "regen": 10000, "battery": 150000, "cac": 150000,
         "efficiency": 10000, "charging": 5000, "settings": 5000, "control_diagnostic": 250, "turn_diagnostic": 120, "driving_evidence": 720,
     }
     LEGACY = {
@@ -808,6 +808,12 @@ class TelemetryRecorder:
 
     def _battery_health(self, now, speed, power_kw, sample):
         bms = sample.get("bms", {})
+        cac = fresh_cac(bms, time.time())
+        if cac and cac["cac_observed_at"] != getattr(self, "last_cac_observed_at", None):
+            queued = HISTORY_DB.append("cac", {"recorded_at": cac["cac_observed_at"], **cac,
+                                      "source": "passive_bus1_0x7e2_page0", "brick_cac_available": False})
+            if queued:
+                self.last_cac_observed_at = cac["cac_observed_at"]
         voltage, current = num(bms.get("pack_v")), num(bms.get("pack_i"))
         load_a = -current
         cells = [num(v) for v in bms.get("bricks", []) if 2000 < num(v) < 5000]
@@ -862,6 +868,8 @@ class TelemetryRecorder:
             "max_regen_kw": round(max(valid("max_regen") or [0]), 1),
             "sample_count": len(rows), "resistance_samples": len(resistances),
             **fresh_cac(latest, time.time()),
+            "module_voltage_columns": ["coverage", "oldest_unix_s", "newest_unix_s", "series_v", "spread_mv", "weakest_brick_index"],
+            "module_voltage": [[m[k] for k in ("voltage_coverage", "voltage_observed_at_oldest", "voltage_observed_at_newest", "series_voltage_v", "brick_spread_mv", "weakest_voltage_brick_index")] for m in module_health(sample)],
         }
         BATTERY_STORE.append(record)
         self.health_window = []
@@ -972,7 +980,10 @@ def battery_health_report(days=30):
     trend = [{"t": row.get("recorded_at"), "capacity": row.get("nom_full_kwh"), "resistance": row.get("resistance_mohm"), "spread": row.get("cell_spread_mv"), "sag": row.get("voltage_sag_v"), "temp": row.get("pack_temp_c"), **{k: row.get(k) for k in ("cac_min_ah", "cac_avg_ah", "cac_max_ah", "cac_spread_ah", "cac_observed_at")}} for row in rows]
     live_bms = STATE.get("bms", {})
     cac_live = fresh_cac(live_bms, time.time())
+    cac_observations = HISTORY_DB.read("cac", 1)
     cac_latest = next(({k: row.get(k) for k in ("cac_min_ah", "cac_avg_ah", "cac_max_ah", "cac_spread_ah", "cac_observed_at")} for row in reversed(rows) if row.get("cac_min_ah") is not None and row.get("cac_observed_at") is not None), None)
+    if cac_observations:
+        cac_latest = cac_observations[0]
     live_cells = [num(v) for v in live_bms.get("bricks", []) if 2000 < num(v) < 5000]
     if live and (not trend or time.time() - num(trend[-1].get("t")) > 10):
         trend.append({
@@ -997,6 +1008,8 @@ def battery_health_report(days=30):
         "peak_discharge_kw": round(max(values("peak_discharge_kw") or [0]), 1),
         "peak_regen_kw": round(max(values("peak_regen_kw") or [0]), 1),
         "cac_live": cac_live or None, "cac_latest_recorded": cac_latest,
+        "module_health": module_health(STATE),
+        "module_mapping": "Sequential six-brick groups; physical mapping unverified. Temperatures and load estimates unavailable.",
         "trend": trend,
     }
 
@@ -1623,7 +1636,7 @@ def telemetry():
                     STATE["bms"]["min_t"] = min(valid_temps)
                     STATE["bms"]["max_t"] = max(valid_temps)
 
-                recorder_sample = {"car": dict(STATE["car"]), "bms": json.loads(json.dumps(STATE["bms"]))}
+                recorder_sample = {"_assistant_battery_stamps": dict(STATE.get("_assistant_battery_stamps", {})), "car": dict(STATE["car"]), "bms": json.loads(json.dumps(STATE["bms"]))}
 
             if recorder_sample is not None:
                 BMS_HIRES.tick(time.monotonic(), HISTORY_DB, STATE)
@@ -2885,7 +2898,7 @@ body{background:radial-gradient(circle at 38% 0%,#142e36 0,#09141a 42%,#070b0f 1
  <article class="card span6"><div class="label">BMS energy registers</div><div id="bms-energy-kv"></div></article>
  <article class="card span6"><div class="label">Thermal & balance</div><div id="bms-health-kv"></div></article>
  <article class="card span12"><div style="display:flex;justify-content:space-between;gap:10px"><div class="label">96 brick voltages</div><div id="brick-average" class="pill">AVG --</div></div><div id="brick-grid" class="bricks"></div><div class="sub">Red is more than 10 mV below pack average · blue is more than 10 mV above · green is within band.</div></article>
- <article class="card span12"><div class="controls" style="justify-content:space-between"><div><div class="label">Battery health trend</div><div id="battery-confidence" class="sub">Saving once per minute and refreshing live</div></div><div class="controls"><button class="button health-days" data-days="7">7D</button><button class="button health-days active" data-days="30">30D</button><button class="button health-days" data-days="90">90D</button></div></div><div class="count-grid" id="battery-health-counts"></div><canvas id="battery-health-chart" class="chart tall" width="1000" height="300"></canvas><div class="chart-key"><span><i style="background:#79b8ff"></i>Nominal capacity</span><span><i style="background:#ff6f69"></i>Voltage sag</span><span><i style="background:#f4a641"></i>Cell spread</span></div><div class="sub">Capacity changes slowly and only when the BMS reports a new value. Sag and cell spread vary with load, SOC and temperature; tap their saved records in History for context.</div></article>
+ <article class="card span12"><div class="controls" style="justify-content:space-between"><div><div class="label">Battery health trend</div><div id="battery-confidence" class="sub">Saving once per minute and refreshing live</div></div><div class="controls"><button class="button health-days" data-days="7">7D</button><button class="button health-days active" data-days="30">30D</button><button class="button health-days" data-days="90">90D</button></div></div><div id="module-health" style="overflow:auto"></div><div class="count-grid" id="battery-health-counts"></div><canvas id="battery-health-chart" class="chart tall" width="1000" height="300"></canvas><div class="chart-key"><span><i style="background:#79b8ff"></i>Nominal capacity</span><span><i style="background:#ff6f69"></i>Voltage sag</span><span><i style="background:#f4a641"></i>Cell spread</span></div><div class="sub">Capacity changes slowly and only when the BMS reports a new value. Sag and cell spread vary with load, SOC and temperature; tap their saved records in History for context.</div></article>
 </div></section>
 
 <section id="page-energy" class="page"><div class="grid">
@@ -2949,7 +2962,8 @@ function kv(target,rows){$(target).innerHTML=rows.map(x=>`<div class="metric-row
 function renderBMS(b){let pv=n(b.pack_v),pi=n(b.pack_i),power=-(pv*pi)/1000,cells=(b.bricks||[]).map(Number).filter(v=>v>2000&&v<5000),temps=Object.values(b.temps_dict||{}).map(Number).filter(v=>v>-40&&v<120),min=cells.length?Math.min(...cells):0,max=cells.length?Math.max(...cells):0,avg=cells.length?cells.reduce((a,v)=>a+v,0)/cells.length:0,usable=n(b.usable_full,Math.max(0,n(b.nom_full)-n(b.buffer))),remain=n(b.usable_rem,Math.max(0,n(b.nom_rem)-n(b.buffer))),display=n(b.display_soc,usable?remain/usable*100:0);
  setText('bms-kw',(power>0?'+':'')+power.toFixed(1));setText('bms-pack-v',pv.toFixed(1));setText('bms-pack-i',pi.toFixed(1));setText('bms-display-soc',display.toFixed(1)+'%');setText('bms-nom-full',n(b.nom_full).toFixed(1));setText('bms-range',Math.round(n(b.rated_range)));setText('bms-max-regen',n(b.max_regen).toFixed(0));setText('bms-max-drive',n(b.max_discharge).toFixed(0));let bbFill=$('bb-fill');if(bbFill){bbFill.style.width=display.toFixed(1)+'%';bbFill.className='bb-fill '+(power<-1?'regen':power>1?'drive':'idle')}let bbPwr=$('bb-power');if(bbPwr)bbPwr.innerHTML=Math.abs(power).toFixed(1)+' <span>kW</span>';let bbSoc=$('bb-soc');if(bbSoc)bbSoc.innerHTML=display.toFixed(1)+'% Usable SOC';$('bms-regen-bar').style.width=Math.min(100,Math.max(0,-power)/Math.max(60,n(b.max_regen))*100)+'%';$('bms-drive-bar').style.width=Math.min(100,Math.max(0,power)/Math.max(160,n(b.max_discharge))*100)+'%';
  kv('bms-energy-kv',[['Raw BMS SOC',n(b.ui_soc).toFixed(1)+'%'],['Nominal remaining',n(b.nom_rem).toFixed(1)+' kWh'],['Usable full',usable.toFixed(1)+' kWh'],['Usable remaining',remain.toFixed(1)+' kWh'],['Expected remaining',n(b.expected_rem).toFixed(1)+' kWh'],['Ideal remaining',n(b.ideal_rem).toFixed(1)+' kWh'],['Energy buffer',n(b.buffer).toFixed(1)+' kWh'],['Energy to full',n(b.charge_complete).toFixed(1)+' kWh']]);let ctof=v=>v*9/5+32;kv('bms-health-kv',[['Cell range',cells.length?(min/1000).toFixed(3)+'–'+(max/1000).toFixed(3)+' V':'--'],['Cell spread',cells.length?(max-min).toFixed(1)+' mV':'--'],['Average cell',cells.length?(avg/1000).toFixed(3)+' V':'--'],['Temperature range',temps.length?ctof(Math.min(...temps)).toFixed(1)+'–'+ctof(Math.max(...temps)).toFixed(1)+' °F':'--'],['Average temperature',temps.length?ctof(temps.reduce((a,v)=>a+v,0)/temps.length).toFixed(1)+' °F':'--'],['Capacity vs 77.5 kWh',n(b.nom_full)?(n(b.nom_full)/77.5*100).toFixed(1)+'%':'--']]);setText('brick-average',cells.length?'AVG '+(avg/1000).toFixed(3)+' V':'NO CELL DATA');$('brick-grid').innerHTML=(b.bricks||Array(96).fill(0)).map(v=>{let cls=v<2000?'none':v<avg-10?'low':v>avg+10?'high':'ok';return `<div class="brick ${cls}" title="${Math.round(n(v))} mV">${v>2000?(v/1000).toFixed(2):'--'}</div>`}).join('')}
-document.querySelectorAll('.health-days').forEach(b=>b.onclick=()=>loadBatteryHealth(+b.dataset.days));async function loadBatteryHealth(days=healthDays){healthDays=days;localStorage.setItem('nap-health-days',days);document.querySelectorAll('.health-days').forEach(b=>b.classList.toggle('active',+b.dataset.days===days));try{let r=await fetchJson('/api/battery/health?days='+days);let live=(r.trend||[]).some(p=>p.live);setText('battery-confidence',`${String(r.confidence||'learning').toUpperCase()} · ${n(r.sample_count)} saved observations · ${live?'live point shown · ':''}latest saved ${stamp(r.last_observation_at)}`);$('battery-health-counts').innerHTML=[['Capacity',r.capacity_kwh==null?'Learning':n(r.capacity_kwh).toFixed(1)+' kWh'],['Retention',r.capacity_retention_pct==null?'Learning':n(r.capacity_retention_pct).toFixed(1)+'%'],['Resistance',r.resistance_mohm==null?'--':n(r.resistance_mohm).toFixed(1)+' mΩ'],['Typical spread',r.typical_cell_spread_mv==null?'--':n(r.typical_cell_spread_mv).toFixed(1)+' mV'],['Largest sag',r.largest_sag_v==null?'--':n(r.largest_sag_v).toFixed(1)+' V'],['Weak brick',r.weakest_brick==null?'--':'#'+(n(r.weakest_brick)+1)],...['min','avg','max','spread'].map(k=>['CAC '+k,r.cac_live?.['cac_'+k+'_ah']==null?'--':n(r.cac_live['cac_'+k+'_ah']).toFixed(1)+' Ah'])].map(x=>`<div class="count"><b>${x[1]}</b><span>${x[0]}</span></div>`).join('');drawHealthChart('battery-health-chart',r.trend||[])}catch(e){connected(false)}}
+function renderModuleHealth(r){let el=$('module-health');if(!el)return;el.innerHTML='<p>Pack CAC: '+(r.cac_live?'fresh · observed '+stamp(r.cac_live.cac_observed_at):'unavailable or stale')+' · Last recorded: '+(r.cac_latest_recorded?[r.cac_latest_recorded.cac_min_ah,r.cac_latest_recorded.cac_avg_ah,r.cac_latest_recorded.cac_max_ah].join(' / ')+' Ah · '+stamp(r.cac_latest_recorded.cac_observed_at):'none')+'</p><p>Six-brick series groups · physical module mapping unverified · brick indices start at 0</p><p>CAC per brick, mapped temperature, resistance and load sag: unavailable until their sources are verified.</p><table><thead><tr><th>Group</th><th>Bricks</th><th>Coverage</th><th>Voltage</th><th>Spread</th><th>Weak voltage brick</th><th>Limiting CAC</th></tr></thead><tbody>'+(r.module_health||[]).map(m=>`<tr><td>${m.module_series_index}</td><td>${m.brick_indices[0]}–${m.brick_indices[5]}</td><td>${m.voltage_coverage}/6</td><td>${m.series_voltage_v==null?'--':m.series_voltage_v.toFixed(3)+' V'}</td><td>${m.brick_spread_mv==null?'--':m.brick_spread_mv.toFixed(1)+' mV'}</td><td>${m.weakest_voltage_brick_index??'--'}</td><td>Unavailable</td></tr>`).join('')+'</tbody></table>'}
+document.querySelectorAll('.health-days').forEach(b=>b.onclick=()=>loadBatteryHealth(+b.dataset.days));async function loadBatteryHealth(days=healthDays){healthDays=days;localStorage.setItem('nap-health-days',days);document.querySelectorAll('.health-days').forEach(b=>b.classList.toggle('active',+b.dataset.days===days));try{let r=await fetchJson('/api/battery/health?days='+days);let live=(r.trend||[]).some(p=>p.live);setText('battery-confidence',`${String(r.confidence||'learning').toUpperCase()} · ${n(r.sample_count)} saved observations · ${live?'live point shown · ':''}latest saved ${stamp(r.last_observation_at)}`);$('battery-health-counts').innerHTML=[['Capacity',r.capacity_kwh==null?'Learning':n(r.capacity_kwh).toFixed(1)+' kWh'],['Retention',r.capacity_retention_pct==null?'Learning':n(r.capacity_retention_pct).toFixed(1)+'%'],['Resistance',r.resistance_mohm==null?'--':n(r.resistance_mohm).toFixed(1)+' mΩ'],['Typical spread',r.typical_cell_spread_mv==null?'--':n(r.typical_cell_spread_mv).toFixed(1)+' mV'],['Largest sag',r.largest_sag_v==null?'--':n(r.largest_sag_v).toFixed(1)+' V'],['Weak brick',r.weakest_brick==null?'--':'#'+(n(r.weakest_brick)+1)],...['min','avg','max','spread'].map(k=>['CAC '+k,r.cac_live?.['cac_'+k+'_ah']==null?'--':n(r.cac_live['cac_'+k+'_ah']).toFixed(1)+' Ah'])].map(x=>`<div class="count"><b>${x[1]}</b><span>${x[0]}</span></div>`).join('');renderModuleHealth(r);drawHealthChart('battery-health-chart',r.trend||[])}catch(e){connected(false)}}
 async function loadLab(history=false){try{let d=await fetchJson('/api/lab/state'+(history?'?history=1':''));renderLab(d);renderDiagnostics({recorder:d.recorder,database:d.database})}catch(e){toast('Analytics unavailable',true)}}
 function renderLab(d){let live=d.live||{},trip=d.trip||{},energy=d.energy||{},regen=d.regen,charge=d.charge||d.last_charge,power=n(energy.power_kw),miles=n(trip.distance_m)*.000621371,wh=miles>.05?n(trip.energy_kwh)*1000/miles:null;setText('energy-power',(power>0?'+':'')+power.toFixed(1)+' kW');setText('energy-direction',power>1?'Driving':power<-1?'Charging / regen':'Idle');setText('energy-distance',miles.toFixed(1)+' mi');setText('energy-efficiency',wh==null?'Waiting for distance':Math.round(wh)+' Wh/mi');setText('energy-regen',n(energy.regen_kw).toFixed(1)+' kW');setText('energy-regen-state',regen?n(regen.energy_recovered_kwh).toFixed(3)+' kWh this event':'No regen event');renderMeters(d.trip_meters||{});drawEnergy(d.battery_minute||[]);setText('charge-status',d.charge?'Charging now':charge?'Last session':'Waiting');setText('charge-detail',charge?`${n(charge.energy_added_kwh).toFixed(2)} kWh · ${n(charge.peak_kw).toFixed(0)} kW peak`:'Sustained stationary charging is logged after ten seconds.');drawCharge(charge&&charge.curve||[]);setText('perf-speed',Math.round(n(live.speed_mph)));setText('perf-g',n(live.accel_g).toFixed(3));let run=live.drag||d.last_run,m=run&&run.milestones_s||{};setText('perf-chip',live.drag?'RECORDING':run?'LAST RUN':'READY');setText('perf-last',run?`${String(run.kind||'run').toUpperCase()} · ${runResult(run)} · peak ${n(run.peak_accel_g).toFixed(2)} G`:'Automatic recording remains active on the comma.');let keys=['0-10','0-30','0-60','0-100','1/8-mile','1/4-mile'];$('perf-milestones').innerHTML=keys.map(k=>`<div class="count"><b>${m[k]==null?'--':n(m[k]).toFixed(2)+' s'}</b><span>${k}</span></div>`).join('');if(Array.isArray(d.recent_runs))renderPerformance(d.recent_runs)}
 function renderMeters(meters){$('trip-meters').innerHTML=['A','B','SHIFT'].map(name=>{let m=meters[name]||{},mi=n(m.distance_m)*.000621371,eff=mi>.05?n(m.net_kwh)*1000/mi:0;return `<div class="card span4"><div style="display:flex;justify-content:space-between"><b>${name==='SHIFT'?'WORK SHIFT':'TRIP '+name}</b><span class="pill ${m.enabled?'live':''}">${m.enabled?'RUNNING':'PAUSED'}</span></div><div class="value">${mi.toFixed(1)} mi</div><div class="sub">${Math.round(eff)} Wh/mi · ${n(m.regen_kwh).toFixed(2)} kWh regen · ${humanTime(m.elapsed_s)}</div><div class="controls" style="margin-top:12px"><button class="button" onclick="tripAction('${name}','toggle')">Start / pause</button><button class="button" onclick="tripAction('${name}','reset')">Reset + log</button></div></div>`}).join('')}
@@ -3334,7 +3348,7 @@ def init_globals():
     SETTINGS_STORE = SqliteStore(HISTORY_DB, "settings")
     RECORDER = TelemetryRecorder()
     HISTORY_STORES = {
-        "performance": RUN_STORE, "regen": REGEN_STORE, "battery": BATTERY_STORE,
+        "performance": RUN_STORE, "regen": REGEN_STORE, "battery": BATTERY_STORE, "cac": SqliteStore(HISTORY_DB, "cac"),
         "efficiency": TRIP_STORE, "charging": CHARGE_STORE, "settings": SETTINGS_STORE,
     }
 
