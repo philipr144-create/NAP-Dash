@@ -1,0 +1,63 @@
+Display transfer and model-lane alignment changes
+
+No cellular restrictions, usage caps, upload-policy changes or vehicle-control
+changes are included.
+
+Live battery readings retain the existing foreground update cadence. A new
+battery_live view sends the values needed by the dashboard and compact module
+rows. It retains numeric precision, coverage, freshness and source times.
+The original battery endpoint remains available with its full payload.
+Assistant access, database recording and historical records are unchanged.
+
+History is fetched on entry, period selection and once a minute, independently
+of fast readings. The current live chart point continues to update between
+history refreshes. Errors retry sooner; reconnecting resumes live updates.
+
+JSON/HTML use negotiated lossless gzip compression. Clients not accepting gzip
+still receive ordinary responses. The deployed SSE endpoint compresses events
+across frames and flushes each event immediately, preserving its timing and
+complete decoded payload. It does not reduce the event cadence.
+
+Scene scripts support compressed responses and conditional cache validation.
+Map geometry has an opt-in unchanged-revision response; the separate fast pose
+feed continues updating. Existing map clients can still request full geometry.
+
+Hidden dashboards stop polling. Leaving Cameras, or hiding the browser, releases
+the video source while preserving its selection and playback position for return.
+This is lifecycle cleanup, not a cellular-specific video restriction. No network
+settings or cellular permissions are changed.
+
+Model-aligned map display:
+- Use a mutually consistent high-confidence pair of model lane boundaries.
+- Require a fresh geographic pose and a close, heading-consistent matched road.
+- Smooth a bounded visual yaw correction toward the model lane tangent.
+- Smooth a bounded lane-width fit on the matched roadway only; other roads and
+  buildings retain their mapped geometry. Quantize the display width used for
+  geometry rebuilding to avoid rebuilding on every small measurement fluctuation.
+- Fade yaw correction when reliable evidence disappears. Do not claim alignment
+  for stale, single-boundary, contradictory or implausible-width observations.
+- Preserve geographic heading/position separately. The driving model, CAN receiver,
+  planner, controls, settings and recorder are not modified.
+
+Source layout:
+server_v21.py includes compatible dashboard changes for this repository checkpoint.
+scene/ contains the native scene assets installed by the display deployment.
+The running device has a newer dashboard than the repository checkpoint, including
+its SSE transport. display-patches/transport-and-model-lanes.patch records the
+minimal delta against that inspected runtime baseline. Review exact baseline
+revisions before applying it; do not blindly apply both overlays.
+
+Validation:
+Transport tests cover exact decoded values, gzip opt-out, immediate per-event
+flush and compact-module reconstruction. HTTP checks cover response status,
+content lengths, uncompressed compatibility and changed-asset cache invalidation.
+Scene tests cover tangent/width convergence, preserved geographic heading,
+confidence and stale-data rejection, graceful fade-out, and the existing synthetic
+turn-motion regression at 2/5/10/30/60 FPS. Existing CAC/database/assistant and
+read-API tests also pass. Python and JavaScript syntax checks pass.
+
+The files were installed while offroad and the server restarted and resumed
+recording without write errors. Connectivity was subsequently lost before final
+browser and live bandwidth verification. Fixture compression comparisons are not
+live transfer-rate measurements. Real-road alignment remains to be confirmed on
+a subsequent drive; synthetic replay is not proof of perfect geographic mapping.

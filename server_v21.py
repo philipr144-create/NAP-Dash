@@ -9,6 +9,7 @@ from server.nap_turn_diagnostics import TurnDiagnostics
 from server.nap_driving_evidence import DrivingEvidence
 from server.nap_bms_hires import BMS_HIRES  # NAP_BMS_HIRES_V1
 from server.nap_bms_cac import decode_cac, fresh_cac, module_health
+from server.nap_dashboard_transport import compact_battery, compressed_body
 from server.nap_recorded_diagnostics import replay as replay_recorded, REPLAY_LOCK, replay_path_flag
 
 SENTRY = None
@@ -1112,6 +1113,8 @@ def history_export(kind, format_name, limit=1000):
 def state_snapshot(view="summary"):
     navigation_snapshot()
     with LOCK:
+        if view == "battery_live":
+            return json.loads(json.dumps(compact_battery(STATE, module_health(STATE), fresh_cac(STATE.get("bms", {}), time.time()))))
         if view == "battery":
             return json.loads(json.dumps(STATE))
         keys = ("ts", "car", "drive", "control_modes", "lead1", "settings", "health", "engagement", "navigation")
@@ -2940,7 +2943,7 @@ body{background:radial-gradient(circle at 38% 0%,#142e36 0,#09141a 42%,#070b0f 1
 <section id="page-phone" class="page"><div class="grid"><article class="card span12"><div class="label">Phone navigation remote</div><div class="sub" style="margin-bottom:12px">Send and test phone guidance without leaving the telemetry application.</div><iframe class="phone-frame" src="/phone-nav" title="NAP phone navigation remote"></iframe></article></div></section>
 </main></div><div id="detail-backdrop" class="detail-backdrop" onclick="if(event.target===this)closeDetail()"><div class="detail-sheet"><div class="detail-head"><div><div id="detail-kind" class="history-kind">EVENT</div><div id="detail-title" class="value" style="font-size:1.65rem">Details</div><div id="detail-time" class="sub"></div></div><button class="button" onclick="closeDetail()">Close</button></div><div id="detail-grid" class="detail-grid"></div><div id="detail-extra"></div></div></div><div id="toast" class="toast"></div>
 <script>
-const $=id=>document.getElementById(id);let activeTab=localStorage.getItem('nap-active-tab')||'overview',state={settings:{}},pollTimer=null,historyKind=localStorage.getItem('nap-history-kind')||'all',historyData={},historyRows=[],performanceRows=[],routesLoaded=false,currentRoute=null,currentSeg=null,logData=[],batteryLogData=[],hudOn=false,healthDays=Number(localStorage.getItem('nap-health-days'))||30,perfHistoryTick=0,batteryHealthTick=0;
+const $=id=>document.getElementById(id);let activeTab=localStorage.getItem('nap-active-tab')||'overview',state={settings:{}},pollTimer=null,historyKind=localStorage.getItem('nap-history-kind')||'all',historyData={},historyRows=[],performanceRows=[],routesLoaded=false,currentRoute=null,currentSeg=null,logData=[],batteryLogData=[],hudOn=false,healthDays=Number(localStorage.getItem('nap-health-days'))||30,perfHistoryTick=0,batteryHealthTick=0,batteryHealthCache=null,nextBatteryHistoryAt=0;
 // Settings live on Home so the driving controls are always prominent.
 const settingsGrid=$('page-settings').querySelector('.grid');const settingCards=[...settingsGrid.children];$('home-personality-slot').append(settingCards[0]);$('home-feature-slot').append(settingCards[1]);$('home-trim-slot').append(settingCards[2]);$('home-audit-slot').append(settingCards[3]);$('page-settings').remove();
 const esc=v=>String(v==null?'':v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -2951,10 +2954,15 @@ function humanTime(s){s=Math.max(0,n(s));let d=Math.floor(s/86400),h=Math.floor(
 function eventDuration(s){s=Math.max(0,n(s));return s<60?s.toFixed(1)+' sec':humanTime(s)}
 function fmtClock(s){s=Math.max(0,n(s));return `${String(Math.floor(s/60)).padStart(2,'0')}:${String(Math.floor(s%60)).padStart(2,'0')}`}
 document.querySelectorAll('.tabs button').forEach(button=>button.onclick=()=>switchTab(button.dataset.tab));
-function switchTab(tab){if(!$('page-'+tab))tab='overview';activeTab=tab;localStorage.setItem('nap-active-tab',tab);document.querySelectorAll('.tabs button').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));document.querySelectorAll('.page').forEach(p=>p.classList.toggle('active',p.id==='page-'+tab));if(tab==='history')loadHistory();if(tab==='cameras')loadRoutes();if(tab==='battery')loadBatteryHealth();schedulePoll(true)}
-function schedulePoll(immediate=false){clearTimeout(pollTimer);let delay=300;if(!delay)return;pollTimer=setTimeout(async()=>{if(['energy','performance'].includes(activeTab))await loadLab(activeTab==='performance'&&perfHistoryTick++%40===0);else{await loadState(activeTab==='battery'?'battery':'summary');if(activeTab==='battery'&&batteryHealthTick++%2===0)await loadBatteryHealth()};schedulePoll()},immediate?0:delay)}
+function switchTab(tab){if(!$('page-'+tab))tab='overview';if(activeTab==='cameras'&&tab!=='cameras')suspendCamera();activeTab=tab;localStorage.setItem('nap-active-tab',tab);document.querySelectorAll('.tabs button').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));document.querySelectorAll('.page').forEach(p=>p.classList.toggle('active',p.id==='page-'+tab));if(tab==='history')loadHistory();if(tab==='cameras'){loadRoutes();resumeCamera();}if(tab==='battery')loadBatteryHealth();schedulePoll(true)}
+let pollGeneration=0;
+function schedulePoll(immediate=false){const generation=++pollGeneration;clearTimeout(pollTimer);if(document.hidden)return;pollTimer=setTimeout(async()=>{if(['energy','performance'].includes(activeTab))await loadLab(activeTab==='performance'&&perfHistoryTick++%40===0);else{await loadState(activeTab==='battery'?'battery':'summary');if(activeTab==='battery'&&performance.now()>=nextBatteryHistoryAt)await loadBatteryHealth()};if(generation===pollGeneration)schedulePoll()},immediate?0:300)}
+let suspendedCamera=null;
+function suspendCamera(){const v=$('player');if(!v||!v.getAttribute('src'))return;suspendedCamera={src:v.getAttribute('src'),time:v.currentTime||0,playing:!v.paused};v.pause();v.removeAttribute('src');v.load();}
+function resumeCamera(){if(document.hidden||activeTab!=='cameras'||!suspendedCamera)return;const p=suspendedCamera;suspendedCamera=null;const v=$('player');v.onloadedmetadata=()=>{v.onloadedmetadata=null;v.currentTime=Math.min(p.time,Number.isFinite(v.duration)?v.duration:p.time);if(p.playing)v.play().catch(()=>{});};v.src=p.src;v.load();}
+document.addEventListener('visibilitychange',()=>{if(document.hidden){++pollGeneration;clearTimeout(pollTimer);suspendCamera();}else{resumeCamera();schedulePoll(true);}});
 async function fetchJson(url,options){let response=await fetch(url,{cache:'no-store',...options});if(!response.ok)throw Error('HTTP '+response.status);return response.json()}
-async function loadState(view='summary'){try{let data=await fetchJson('/api/state?view='+view);renderState(data);if(view==='battery')renderBMS(data.bms||{});connected(true,data.ts)}catch(e){connected(false)}}
+async function loadState(view='summary'){try{let data=await fetchJson('/api/state?view='+(view==='battery'?'battery_live':view));renderState(data);if(view==='battery'){renderBMS(data.bms||{});renderBatteryLive(data);}connected(true,data.ts)}catch(e){connected(false)}}
 function connected(ok,ts){$('top-status').textContent=ok?'CONNECTED':'OFFLINE';$('top-status').className=ok?'good':'bad';$('top-age').textContent=ok&&ts?'Updated '+new Date(ts*1000).toLocaleTimeString():'No response from comma'}
 function renderState(s){state=s;let c=s.car||{},b=s.bms||{},drive=s.drive||{},lead=s.lead1||{},q=s.settings||{},health=s.health||{},power=-(n(b.pack_v)*n(b.pack_i))/1000,mph=n(c.vEgo)*2.236936;
  setText('overview-speed',Math.round(mph));setText('overview-drive',drive.active?'ENGAGED':drive.enabled?'READY':'STANDBY');setText('overview-soc',n(b.ui_soc).toFixed(1));setText('overview-power',(power>0?'+':'')+power.toFixed(1));setText('overview-range',Math.round(n(b.rated_range)));setText('overview-engaged',drive.active?'ACTIVE':'OFF');setText('overview-lead',lead.status?n(lead.dRel).toFixed(1)+' m':'None');setText('overview-cruise',n(c.vCruise)>5?Math.round(n(c.vCruise)*.621371):'--');$('overview-drive').className='hero-state '+(drive.active?'engaged':drive.enabled?'ready':'standby');setText('overview-cpu',Math.round(n(health.temp))+'°C');setText('overview-storage',n(health.storagePct).toFixed(0)+'% used');setText('overview-uptime',humanTime(health.uptime));
@@ -3001,7 +3009,20 @@ function renderModuleHealth(r){
  <div class="mc-footnote">All voltage ranges share one scale${fresh.length?`: ${fmt(axisLo/1000,3)}–${fmt(axisHi/1000,3)} V`:''}. Colors compare the current scan; they are not a health diagnosis.<br>Groups are six consecutive series bricks, not a verified physical pack layout. Brick indices start at 0. Readings form a rolling scan.</div>`;
  el.onclick=event=>{const button=event.target.closest('[data-module]');if(!button||!el.contains(button))return;el.dataset.selected=button.dataset.module;renderModuleHealth(r);el.querySelector(`[data-module="${button.dataset.module}"]`)?.focus({preventScroll:true});};
 }
-document.querySelectorAll('.health-days').forEach(b=>b.onclick=()=>loadBatteryHealth(+b.dataset.days));async function loadBatteryHealth(days=healthDays){healthDays=days;localStorage.setItem('nap-health-days',days);document.querySelectorAll('.health-days').forEach(b=>b.classList.toggle('active',+b.dataset.days===days));try{let r=await fetchJson('/api/battery/health?days='+days);let live=(r.trend||[]).some(p=>p.live);setText('battery-confidence',`${String(r.confidence||'learning').toUpperCase()} · ${n(r.sample_count)} saved observations · ${live?'live point shown · ':''}latest saved ${stamp(r.last_observation_at)}`);$('battery-health-counts').innerHTML=[['Capacity',r.capacity_kwh==null?'Learning':n(r.capacity_kwh).toFixed(1)+' kWh'],['Retention',r.capacity_retention_pct==null?'Learning':n(r.capacity_retention_pct).toFixed(1)+'%'],['Resistance',r.resistance_mohm==null?'--':n(r.resistance_mohm).toFixed(1)+' mΩ'],['Typical spread',r.typical_cell_spread_mv==null?'--':n(r.typical_cell_spread_mv).toFixed(1)+' mV'],['Largest sag',r.largest_sag_v==null?'--':n(r.largest_sag_v).toFixed(1)+' V'],['Weak brick',r.weakest_brick==null?'--':'#'+(n(r.weakest_brick)+1)]].map(x=>`<div class="count"><b>${x[1]}</b><span>${x[0]}</span></div>`).join('');renderModuleHealth(r);drawHealthChart('battery-health-chart',r.trend||[])}catch(e){connected(false)}}
+function renderBatteryLive(data){
+ const packed=data.module_voltage;let groups=[];
+ if(packed&&Array.isArray(packed.columns)&&Array.isArray(packed.rows))groups=packed.rows.map((row,i)=>({...Object.fromEntries(packed.columns.map((k,j)=>[k,row[j]])),module_series_index:i+1,brick_indices:Array.from({length:6},(_,j)=>i*6+j)}));
+ const r=batteryHealthCache||{};
+ if(data.cac_live)r.cac_latest_recorded=data.cac_live;
+ renderModuleHealth({...r,cac_live:data.cac_live||null,module_health:groups});
+ if(batteryHealthCache){
+  const b=data.bms||{},cells=(b.bricks||[]).filter(v=>typeof v==='number'&&v>2000&&v<5000);
+  const points=(r.trend||[]).filter(p=>!p.live);
+  points.push({t:data.ts,capacity:b.nom_full,spread:cells.length?Math.max(...cells)-Math.min(...cells):null,resistance:null,sag:null,temp:null,live:true});
+  drawHealthChart('battery-health-chart',points);
+ }
+}
+document.querySelectorAll('.health-days').forEach(b=>b.onclick=()=>loadBatteryHealth(+b.dataset.days));async function loadBatteryHealth(days=healthDays){nextBatteryHistoryAt=performance.now()+60000;healthDays=days;localStorage.setItem('nap-health-days',days);document.querySelectorAll('.health-days').forEach(b=>b.classList.toggle('active',+b.dataset.days===days));try{let r=await fetchJson('/api/battery/health?days='+days);batteryHealthCache=r;let live=(r.trend||[]).some(p=>p.live);setText('battery-confidence',`${String(r.confidence||'learning').toUpperCase()} · ${n(r.sample_count)} saved observations · ${live?'live point shown · ':''}latest saved ${stamp(r.last_observation_at)}`);$('battery-health-counts').innerHTML=[['Capacity',r.capacity_kwh==null?'Learning':n(r.capacity_kwh).toFixed(1)+' kWh'],['Retention',r.capacity_retention_pct==null?'Learning':n(r.capacity_retention_pct).toFixed(1)+'%'],['Resistance',r.resistance_mohm==null?'--':n(r.resistance_mohm).toFixed(1)+' mΩ'],['Typical spread',r.typical_cell_spread_mv==null?'--':n(r.typical_cell_spread_mv).toFixed(1)+' mV'],['Largest sag',r.largest_sag_v==null?'--':n(r.largest_sag_v).toFixed(1)+' V'],['Weak brick',r.weakest_brick==null?'--':'#'+(n(r.weakest_brick)+1)]].map(x=>`<div class="count"><b>${x[1]}</b><span>${x[0]}</span></div>`).join('');renderModuleHealth(r);drawHealthChart('battery-health-chart',r.trend||[])}catch(e){nextBatteryHistoryAt=performance.now()+5000;connected(false)}}
 async function loadLab(history=false){try{let d=await fetchJson('/api/lab/state'+(history?'?history=1':''));renderLab(d);renderDiagnostics({recorder:d.recorder,database:d.database})}catch(e){toast('Analytics unavailable',true)}}
 function renderLab(d){let live=d.live||{},trip=d.trip||{},energy=d.energy||{},regen=d.regen,charge=d.charge||d.last_charge,power=n(energy.power_kw),miles=n(trip.distance_m)*.000621371,wh=miles>.05?n(trip.energy_kwh)*1000/miles:null;setText('energy-power',(power>0?'+':'')+power.toFixed(1)+' kW');setText('energy-direction',power>1?'Driving':power<-1?'Charging / regen':'Idle');setText('energy-distance',miles.toFixed(1)+' mi');setText('energy-efficiency',wh==null?'Waiting for distance':Math.round(wh)+' Wh/mi');setText('energy-regen',n(energy.regen_kw).toFixed(1)+' kW');setText('energy-regen-state',regen?n(regen.energy_recovered_kwh).toFixed(3)+' kWh this event':'No regen event');renderMeters(d.trip_meters||{});drawEnergy(d.battery_minute||[]);setText('charge-status',d.charge?'Charging now':charge?'Last session':'Waiting');setText('charge-detail',charge?`${n(charge.energy_added_kwh).toFixed(2)} kWh · ${n(charge.peak_kw).toFixed(0)} kW peak`:'Sustained stationary charging is logged after ten seconds.');drawCharge(charge&&charge.curve||[]);setText('perf-speed',Math.round(n(live.speed_mph)));setText('perf-g',n(live.accel_g).toFixed(3));let run=live.drag||d.last_run,m=run&&run.milestones_s||{};setText('perf-chip',live.drag?'RECORDING':run?'LAST RUN':'READY');setText('perf-last',run?`${String(run.kind||'run').toUpperCase()} · ${runResult(run)} · peak ${n(run.peak_accel_g).toFixed(2)} G`:'Automatic recording remains active on the comma.');let keys=['0-10','0-30','0-60','0-100','1/8-mile','1/4-mile'];$('perf-milestones').innerHTML=keys.map(k=>`<div class="count"><b>${m[k]==null?'--':n(m[k]).toFixed(2)+' s'}</b><span>${k}</span></div>`).join('');if(Array.isArray(d.recent_runs))renderPerformance(d.recent_runs)}
 function renderMeters(meters){$('trip-meters').innerHTML=['A','B','SHIFT'].map(name=>{let m=meters[name]||{},mi=n(m.distance_m)*.000621371,eff=mi>.05?n(m.net_kwh)*1000/mi:0;return `<div class="card span4"><div style="display:flex;justify-content:space-between"><b>${name==='SHIFT'?'WORK SHIFT':'TRIP '+name}</b><span class="pill ${m.enabled?'live':''}">${m.enabled?'RUNNING':'PAUSED'}</span></div><div class="value">${mi.toFixed(1)} mi</div><div class="sub">${Math.round(eff)} Wh/mi · ${n(m.regen_kwh).toFixed(2)} kWh regen · ${humanTime(m.elapsed_s)}</div><div class="controls" style="margin-top:12px"><button class="button" onclick="tripAction('${name}','toggle')">Start / pause</button><button class="button" onclick="tripAction('${name}','reset')">Reset + log</button></div></div>`}).join('')}
@@ -3121,7 +3142,10 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self,*a): pass
     def send_json(self, o, status=200):
         b = json.dumps(o, separators=(",", ":")).encode()
+        b, zipped = compressed_body(b, self.headers.get("Accept-Encoding", ""))
         self.send_response(status); self.send_header("Content-Type", "application/json")
+        self.send_header("Vary", "Accept-Encoding")
+        if zipped: self.send_header("Content-Encoding", "gzip")
         self.send_header("Cache-Control", "no-cache, no-store"); self.send_header("Content-Length", str(len(b)))
         self.end_headers(); self.wfile.write(b)
     def send_bytes(self, body, content_type, filename=None, status=200):
@@ -3168,9 +3192,11 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 REPLAY_LOCK.release()
         if p in ("/", "/index.html"):
-            b = DASHBOARD_HTML.encode()
+            b, zipped = compressed_body(DASHBOARD_HTML.encode(), self.headers.get("Accept-Encoding", ""))
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Vary", "Accept-Encoding")
+            if zipped: self.send_header("Content-Encoding", "gzip")
             self.send_header("Cache-Control", "no-cache, no-store")
             self.send_header("Content-Length", str(len(b)))
             self.end_headers()

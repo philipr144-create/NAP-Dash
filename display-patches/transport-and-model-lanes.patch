@@ -1,0 +1,352 @@
+--- a/server_v21.py
++++ b/server_v21.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-import csv, io, json, threading, time, os, subprocess, glob, traceback, uuid, sqlite3, queue, statistics
++import hashlib, csv, io, json, threading, time, os, subprocess, glob, traceback, uuid, sqlite3, queue, statistics
+ from pathlib import Path
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ from urllib.parse import urlparse, parse_qs, unquote
+@@ -9,6 +9,7 @@
+ from server.nap_driving_evidence import DrivingEvidence
+ from server.nap_bms_hires import BMS_HIRES  # NAP_BMS_HIRES_V1
+ from server.nap_bms_cac import decode_cac, fresh_cac, module_health
++from server.nap_dashboard_transport import compact_battery, compressed_body, accepts_gzip, GzipEvents
+ from server.nap_recorded_diagnostics import replay as replay_recorded, REPLAY_LOCK, replay_path_flag
+ 
+ SENTRY = None
+@@ -50,7 +51,7 @@
+ STATE_STREAM_REVISION = 0
+ WORLD_VIEWER_UNTIL = 0.0
+ _STATE_JSON_CACHE = {}
+-STATE_CACHE_INTERVAL_S = {"summary": 0.025, "battery": 0.25, "world3d": 0.05}
++STATE_CACHE_INTERVAL_S = {"summary": 0.025, "battery": 0.25, "battery_live": 0.25, "world3d": 0.05}
+ 
+ 
+ MPH_PER_MPS = 2.2369362921
+@@ -1133,7 +1134,7 @@
+     values escape into an HTTP worker while telemetry or navigation edits them.
+     Never return nested references to STATE directly.
+     """
+-    if view not in ("battery", "world3d"):
++    if view not in ("battery", "battery_live", "world3d"):
+         view = "summary"
+     now = time.monotonic()
+     with LOCK:
+@@ -1146,7 +1147,9 @@
+         cached = _STATE_JSON_CACHE.get(view)
+         if cached is not None and now - cached[0] < STATE_CACHE_INTERVAL_S[view]:
+             return cached[1]
+-        if view == "battery":
++        if view == "battery_live":
++            payload = compact_battery(STATE, module_health(STATE), fresh_cac(STATE.get("bms", {}), time.time()))
++        elif view == "battery":
+             payload = dict(STATE)
+         else:
+             keys = ("ts", "car", "drive", "control_modes", "plan", "lead1",
+@@ -1157,6 +1160,10 @@
+                     "nom_rem", "buffer", "display_soc", "usable_full",
+                     "usable_rem", "max_discharge", "max_regen")
+             payload["bms"] = {key: STATE["bms"].get(key, 0) for key in keep}
++        if view == "battery_live":
++            encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
++            _STATE_JSON_CACHE[view] = (now, encoded)
++            return encoded
+         if now - STATE.get("vision_objects_mono", 0) <= 2.5:
+             payload["vision_objects"] = STATE.get("vision_objects", [])
+         else:
+@@ -3166,7 +3173,7 @@
+ <section id="page-phone" class="page"><div class="grid"><article class="card span12"><div class="label">Phone navigation remote</div><div class="sub" style="margin-bottom:12px">Send and test phone guidance without leaving the telemetry application.</div><iframe class="phone-frame" data-src="/phone-nav" title="NAP phone navigation remote"></iframe></article></div></section>
+ </main></div><div id="detail-backdrop" class="detail-backdrop" onclick="if(event.target===this)closeDetail()"><div class="detail-sheet"><div class="detail-head"><div><div id="detail-kind" class="history-kind">EVENT</div><div id="detail-title" class="value" style="font-size:1.65rem">Details</div><div id="detail-time" class="sub"></div></div><button class="button" onclick="closeDetail()">Close</button></div><div id="detail-grid" class="detail-grid"></div><div id="detail-extra"></div></div></div><div id="toast" class="toast"></div>
+ <script>
+-const $=id=>document.getElementById(id);let activeTab=localStorage.getItem('nap-active-tab')||'overview',state={settings:{}},pollTimer=null,historyKind=localStorage.getItem('nap-history-kind')||'all',historyData={},historyRows=[],performanceRows=[],routesLoaded=false,currentRoute=null,currentSeg=null,logData=[],batteryLogData=[],hudOn=false,healthDays=Number(localStorage.getItem('nap-health-days'))||30,perfHistoryTick=0,batteryHealthTick=0;
++const $=id=>document.getElementById(id);let activeTab=localStorage.getItem('nap-active-tab')||'overview',state={settings:{}},pollTimer=null,historyKind=localStorage.getItem('nap-history-kind')||'all',historyData={},historyRows=[],performanceRows=[],routesLoaded=false,currentRoute=null,currentSeg=null,logData=[],batteryLogData=[],hudOn=false,healthDays=Number(localStorage.getItem('nap-health-days'))||30,perfHistoryTick=0,batteryHealthTick=0,batteryHealthCache=null,nextBatteryHistoryAt=0;
+ // Settings live on Home so the driving controls are always prominent.
+ const settingsGrid=$('page-settings').querySelector('.grid');const settingCards=[...settingsGrid.children];$('home-personality-slot').append(settingCards[0]);$('home-feature-slot').append(settingCards[1]);$('home-trim-slot').append(settingCards[2]);$('home-audit-slot').append(settingCards[3]);$('page-settings').remove();
+ const esc=v=>String(v==null?'':v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+@@ -3187,11 +3194,15 @@
+  stream.onmessage=event=>{if(activeTab!=='world3d')return;try{const data=JSON.parse(event.data);data.__viewerTransitS=Math.max(0,Math.min(0.5,Date.now()/1000-(Number(data.ts)||Date.now()/1000)));renderState(data);connected(true,data.ts);}catch(error){console.warn('NAP stream parse:',error);}};
+  stream.onerror=()=>{if(d3EventStream!==stream)return;stopWorldStream();d3StreamFailed=true;if(activeTab==='world3d')schedulePoll(true);};
+ }
+-function switchTab(tab){if(!$('page-'+tab))tab='overview';if(activeTab==='world3d'&&tab!=='world3d'){stopWorldStream();d3StreamFailed=false;}activeTab=tab;localStorage.setItem('nap-active-tab',tab);document.body.classList.toggle('mode-3d-fullscreen',tab==='world3d');document.querySelectorAll('.tabs button').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));document.querySelectorAll('.page').forEach(p=>p.classList.toggle('active',p.id==='page-'+tab));if(tab==='world3d'){setTimeout(()=>{if(window.d3Start)window.d3Start();if(window.d3Resize)window.d3Resize();},40);}else{if(window.d3Stop)window.d3Stop();}if(tab==='phone'){const f=document.querySelector('.phone-frame');if(f&&!f.getAttribute('src'))f.src=f.dataset.src;}if(tab==='history')loadHistory();if(tab==='cameras')loadRoutes();if(tab==='battery')loadBatteryHealth();schedulePoll(true)}
++function switchTab(tab){if(!$('page-'+tab))tab='overview';if(activeTab==='cameras'&&tab!=='cameras')suspendCamera();if(activeTab==='world3d'&&tab!=='world3d'){stopWorldStream();d3StreamFailed=false;}activeTab=tab;localStorage.setItem('nap-active-tab',tab);document.body.classList.toggle('mode-3d-fullscreen',tab==='world3d');document.querySelectorAll('.tabs button').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));document.querySelectorAll('.page').forEach(p=>p.classList.toggle('active',p.id==='page-'+tab));if(tab==='world3d'){setTimeout(()=>{if(window.d3Start)window.d3Start();if(window.d3Resize)window.d3Resize();},40);}else{if(window.d3Stop)window.d3Stop();}if(tab==='phone'){const f=document.querySelector('.phone-frame');if(f&&!f.getAttribute('src'))f.src=f.dataset.src;}if(tab==='history')loadHistory();if(tab==='cameras'){loadRoutes();resumeCamera();}if(tab==='battery')loadBatteryHealth();schedulePoll(true)}
+ let pollGeneration=0;
+-function schedulePoll(immediate=false){const generation=++pollGeneration;clearTimeout(pollTimer);if(activeTab==='world3d'){stopWorldStream();return;}let delay=activeTab==='world3d'?(window.d3PollMs||110):300;if(!delay)return;pollTimer=setTimeout(async()=>{if(['energy','performance'].includes(activeTab))await loadLab(activeTab==='performance'&&perfHistoryTick++%40===0);else{await loadState(activeTab==='battery'?'battery':activeTab==='world3d'?'world3d':'summary');if(activeTab==='battery'&&batteryHealthTick++%2===0)await loadBatteryHealth()};if(generation===pollGeneration)schedulePoll()},immediate?0:delay)}
++function schedulePoll(immediate=false){const generation=++pollGeneration;clearTimeout(pollTimer);if(document.hidden)return;if(activeTab==='world3d'){stopWorldStream();return;}let delay=activeTab==='world3d'?(window.d3PollMs||110):300;if(!delay)return;pollTimer=setTimeout(async()=>{if(['energy','performance'].includes(activeTab))await loadLab(activeTab==='performance'&&perfHistoryTick++%40===0);else{await loadState(activeTab==='battery'?'battery':activeTab==='world3d'?'world3d':'summary');if(activeTab==='battery'&&performance.now()>=nextBatteryHistoryAt)await loadBatteryHealth()};if(generation===pollGeneration)schedulePoll()},immediate?0:delay)}
++let suspendedCamera=null;
++function suspendCamera(){const v=$('player');if(!v||!v.getAttribute('src'))return;suspendedCamera={src:v.getAttribute('src'),time:v.currentTime||0,playing:!v.paused};v.pause();v.removeAttribute('src');v.load();}
++function resumeCamera(){if(document.hidden||activeTab!=='cameras'||!suspendedCamera)return;const p=suspendedCamera;suspendedCamera=null;const v=$('player');v.onloadedmetadata=()=>{v.onloadedmetadata=null;v.currentTime=Math.min(p.time,Number.isFinite(v.duration)?v.duration:p.time);if(p.playing)v.play().catch(()=>{});};v.src=p.src;v.load();}
++document.addEventListener('visibilitychange',()=>{if(document.hidden){++pollGeneration;clearTimeout(pollTimer);suspendCamera();}else{resumeCamera();schedulePoll(true);}});
+ async function fetchJson(url,options){let response=await fetch(url,{cache:'no-store',...options});if(!response.ok)throw Error('HTTP '+response.status);return response.json()}
+-async function loadState(view='summary'){const started=performance.now(),controller=typeof AbortController!=='undefined'?new AbortController():null,timer=controller?setTimeout(()=>controller.abort(),3000):null;try{let data=await fetchJson('/api/state?view='+view,controller?{signal:controller.signal}:{});data.__viewerTransitS=Math.max(0,(performance.now()-started)/1000);renderState(data);if(view==='battery')renderBMS(data.bms||{});connected(true,data.ts)}catch(e){connected(false)}finally{if(timer)clearTimeout(timer)}}
++async function loadState(view='summary'){const started=performance.now(),controller=typeof AbortController!=='undefined'?new AbortController():null,timer=controller?setTimeout(()=>controller.abort(),3000):null;try{let data=await fetchJson('/api/state?view='+(view==='battery'?'battery_live':view),controller?{signal:controller.signal}:{});data.__viewerTransitS=Math.max(0,(performance.now()-started)/1000);renderState(data);if(view==='battery'){renderBMS(data.bms||{});renderBatteryLive(data);}connected(true,data.ts)}catch(e){connected(false)}finally{if(timer)clearTimeout(timer)}}
+ function connected(ok,ts){$('top-status').textContent=ok?'CONNECTED':'OFFLINE';$('top-status').className=ok?'good':'bad';$('top-age').textContent=ok&&ts?'Updated '+new Date(ts*1000).toLocaleTimeString():'No response from comma'}
+ function renderState(s){state=s;if(activeTab==='world3d'){if(window.d3Update)window.d3Update(s);return;}let c=s.car||{},b=s.bms||{},drive=s.drive||{},lead=s.lead1||{},q=s.settings||{},health=s.health||{},power=-(n(b.pack_v)*n(b.pack_i))/1000,mph=n(c.vEgo)*2.236936;
+  setText('overview-speed',Math.round(mph));setText('overview-drive',drive.active?'ENGAGED':drive.enabled?'READY':'STANDBY');setText('overview-soc',n(b.ui_soc).toFixed(1));setText('overview-power',(power>0?'+':'')+power.toFixed(1));setText('overview-range',Math.round(n(b.rated_range)));setText('overview-engaged',drive.active?'ACTIVE':'OFF');setText('overview-lead',lead.status?n(lead.dRel).toFixed(1)+' m':'None');setText('overview-cruise',n(c.vCruise)>5?Math.round(n(c.vCruise)*.621371):'--');$('overview-drive').className='hero-state '+(drive.active?'engaged':drive.enabled?'ready':'standby');setText('overview-cpu',Math.round(n(health.temp))+'°C');setText('overview-storage',n(health.storagePct).toFixed(0)+'% used');setText('overview-uptime',humanTime(health.uptime));try{if(window.d3Update&&activeTab==='world3d')window.d3Update(s);}catch(e){console.warn('d3Update error:',e);}
+@@ -3238,7 +3249,20 @@
+  <div class="mc-footnote">All voltage ranges share one scale${fresh.length?`: ${fmt(axisLo/1000,3)}–${fmt(axisHi/1000,3)} V`:''}. Colors compare the current scan; they are not a health diagnosis.<br>Groups are six consecutive series bricks, not a verified physical pack layout. Brick indices start at 0. Readings form a rolling scan.</div>`;
+  el.onclick=event=>{const button=event.target.closest('[data-module]');if(!button||!el.contains(button))return;el.dataset.selected=button.dataset.module;renderModuleHealth(r);el.querySelector(`[data-module="${button.dataset.module}"]`)?.focus({preventScroll:true});};
+ }
+-document.querySelectorAll('.health-days').forEach(b=>b.onclick=()=>loadBatteryHealth(+b.dataset.days));async function loadBatteryHealth(days=healthDays){healthDays=days;localStorage.setItem('nap-health-days',days);document.querySelectorAll('.health-days').forEach(b=>b.classList.toggle('active',+b.dataset.days===days));try{let r=await fetchJson('/api/battery/health?days='+days);let live=(r.trend||[]).some(p=>p.live);setText('battery-confidence',`${String(r.confidence||'learning').toUpperCase()} · ${n(r.sample_count)} saved observations · ${live?'live point shown · ':''}latest saved ${stamp(r.last_observation_at)}`);$('battery-health-counts').innerHTML=[['Capacity',r.capacity_kwh==null?'Learning':n(r.capacity_kwh).toFixed(1)+' kWh'],['Retention',r.capacity_retention_pct==null?'Learning':n(r.capacity_retention_pct).toFixed(1)+'%'],['Resistance',r.resistance_mohm==null?'--':n(r.resistance_mohm).toFixed(1)+' mΩ'],['Typical spread',r.typical_cell_spread_mv==null?'--':n(r.typical_cell_spread_mv).toFixed(1)+' mV'],['Largest sag',r.largest_sag_v==null?'--':n(r.largest_sag_v).toFixed(1)+' V'],['Weak brick',r.weakest_brick==null?'--':'#'+(n(r.weakest_brick)+1)]].map(x=>`<div class="count"><b>${x[1]}</b><span>${x[0]}</span></div>`).join('');renderModuleHealth(r);drawHealthChart('battery-health-chart',r.trend||[])}catch(e){connected(false)}}
++function renderBatteryLive(data){
++ const packed=data.module_voltage;let groups=[];
++ if(packed&&Array.isArray(packed.columns)&&Array.isArray(packed.rows))groups=packed.rows.map((row,i)=>({...Object.fromEntries(packed.columns.map((k,j)=>[k,row[j]])),module_series_index:i+1,brick_indices:Array.from({length:6},(_,j)=>i*6+j)}));
++ const r=batteryHealthCache||{};
++ if(data.cac_live)r.cac_latest_recorded=data.cac_live;
++ renderModuleHealth({...r,cac_live:data.cac_live||null,module_health:groups});
++ if(batteryHealthCache){
++  const b=data.bms||{},cells=(b.bricks||[]).filter(v=>typeof v==='number'&&v>2000&&v<5000);
++  const points=(r.trend||[]).filter(p=>!p.live);
++  points.push({t:data.ts,capacity:b.nom_full,spread:cells.length?Math.max(...cells)-Math.min(...cells):null,resistance:null,sag:null,temp:null,live:true});
++  drawHealthChart('battery-health-chart',points);
++ }
++}
++document.querySelectorAll('.health-days').forEach(b=>b.onclick=()=>loadBatteryHealth(+b.dataset.days));async function loadBatteryHealth(days=healthDays){nextBatteryHistoryAt=performance.now()+60000;healthDays=days;localStorage.setItem('nap-health-days',days);document.querySelectorAll('.health-days').forEach(b=>b.classList.toggle('active',+b.dataset.days===days));try{let r=await fetchJson('/api/battery/health?days='+days);batteryHealthCache=r;let live=(r.trend||[]).some(p=>p.live);setText('battery-confidence',`${String(r.confidence||'learning').toUpperCase()} · ${n(r.sample_count)} saved observations · ${live?'live point shown · ':''}latest saved ${stamp(r.last_observation_at)}`);$('battery-health-counts').innerHTML=[['Capacity',r.capacity_kwh==null?'Learning':n(r.capacity_kwh).toFixed(1)+' kWh'],['Retention',r.capacity_retention_pct==null?'Learning':n(r.capacity_retention_pct).toFixed(1)+'%'],['Resistance',r.resistance_mohm==null?'--':n(r.resistance_mohm).toFixed(1)+' mΩ'],['Typical spread',r.typical_cell_spread_mv==null?'--':n(r.typical_cell_spread_mv).toFixed(1)+' mV'],['Largest sag',r.largest_sag_v==null?'--':n(r.largest_sag_v).toFixed(1)+' V'],['Weak brick',r.weakest_brick==null?'--':'#'+(n(r.weakest_brick)+1)]].map(x=>`<div class="count"><b>${x[1]}</b><span>${x[0]}</span></div>`).join('');renderModuleHealth(r);drawHealthChart('battery-health-chart',r.trend||[])}catch(e){nextBatteryHistoryAt=performance.now()+5000;connected(false)}}
+ async function loadLab(history=false){try{let d=await fetchJson('/api/lab/state'+(history?'?history=1':''));renderLab(d);renderDiagnostics({recorder:d.recorder,database:d.database})}catch(e){toast('Analytics unavailable',true)}}
+ function renderLab(d){let live=d.live||{},trip=d.trip||{},energy=d.energy||{},regen=d.regen,charge=d.charge||d.last_charge,power=n(energy.power_kw),miles=n(trip.distance_m)*.000621371,wh=miles>.05?n(trip.energy_kwh)*1000/miles:null;setText('energy-power',(power>0?'+':'')+power.toFixed(1)+' kW');setText('energy-direction',power>1?'Driving':power<-1?'Charging / regen':'Idle');setText('energy-distance',miles.toFixed(1)+' mi');setText('energy-efficiency',wh==null?'Waiting for distance':Math.round(wh)+' Wh/mi');setText('energy-regen',n(energy.regen_kw).toFixed(1)+' kW');setText('energy-regen-state',regen?n(regen.energy_recovered_kwh).toFixed(3)+' kWh this event':'No regen event');renderMeters(d.trip_meters||{});drawEnergy(d.battery_minute||[]);setText('charge-status',d.charge?'Charging now':charge?'Last session':'Waiting');setText('charge-detail',charge?`${n(charge.energy_added_kwh).toFixed(2)} kWh · ${n(charge.peak_kw).toFixed(0)} kW peak`:'Sustained stationary charging is logged after ten seconds.');drawCharge(charge&&charge.curve||[]);setText('perf-speed',Math.round(n(live.speed_mph)));setText('perf-g',n(live.accel_g).toFixed(3));let run=live.drag||d.last_run,m=run&&run.milestones_s||{};setText('perf-chip',live.drag?'RECORDING':run?'LAST RUN':'READY');setText('perf-last',run?`${String(run.kind||'run').toUpperCase()} · ${runResult(run)} · peak ${n(run.peak_accel_g).toFixed(2)} G`:'Automatic recording remains active on the comma.');let keys=['0-10','0-30','0-60','0-100','1/8-mile','1/4-mile'];$('perf-milestones').innerHTML=keys.map(k=>`<div class="count"><b>${m[k]==null?'--':n(m[k]).toFixed(2)+' s'}</b><span>${k}</span></div>`).join('');if(Array.isArray(d.recent_runs))renderPerformance(d.recent_runs)}
+ function renderMeters(meters){$('trip-meters').innerHTML=['A','B','SHIFT'].map(name=>{let m=meters[name]||{},mi=n(m.distance_m)*.000621371,eff=mi>.05?n(m.net_kwh)*1000/mi:0;return `<div class="card span4"><div style="display:flex;justify-content:space-between"><b>${name==='SHIFT'?'WORK SHIFT':'TRIP '+name}</b><span class="pill ${m.enabled?'live':''}">${m.enabled?'RUNNING':'PAUSED'}</span></div><div class="value">${mi.toFixed(1)} mi</div><div class="sub">${Math.round(eff)} Wh/mi · ${n(m.regen_kwh).toFixed(2)} kWh regen · ${humanTime(m.elapsed_s)}</div><div class="controls" style="margin-top:12px"><button class="button" onclick="tripAction('${name}','toggle')">Start / pause</button><button class="button" onclick="tripAction('${name}','reset')">Reset + log</button></div></div>`}).join('')}
+@@ -3365,13 +3389,20 @@
+     def log_message(self,*a): pass
+     def send_json(self, o, status=200):
+         b = json.dumps(o, separators=(",", ":")).encode()
++        b, zipped = compressed_body(b, self.headers.get("Accept-Encoding", ""))
+         self.send_response(status); self.send_header("Content-Type", "application/json")
++        self.send_header("Vary", "Accept-Encoding")
++        if zipped: self.send_header("Content-Encoding", "gzip")
+         self.send_header("Cache-Control", "no-cache, no-store"); self.send_header("Content-Length", str(len(b)))
+         self.end_headers(); self.wfile.write(b)
+     def send_state_bytes(self, body):
++        body, zipped = compressed_body(body, self.headers.get("Accept-Encoding", ""))
+         self.send_response(200)
+         self.send_header("Content-Type", "application/json")
+         self.send_header("Cache-Control", "no-cache, no-store")
++        self.send_header("Vary", "Accept-Encoding")
++        if zipped:
++            self.send_header("Content-Encoding", "gzip")
+         self.send_header("Content-Length", str(len(body)))
+         self.end_headers()
+         self.wfile.write(body)
+@@ -3379,7 +3410,11 @@
+     def stream_state(self):
+         """Bounded SSE for active 3D viewers; ordinary HTTP remains available."""
+         self.connection.settimeout(5)
++        event_zip = GzipEvents() if accepts_gzip(self.headers.get("Accept-Encoding", "")) else None
+         self.send_response(200)
++        if event_zip:
++            self.send_header("Content-Encoding", "gzip")
++        self.send_header("Vary", "Accept-Encoding")
+         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+         self.send_header("Cache-Control", "no-cache, no-store")
+         self.send_header("Connection", "keep-alive")
+@@ -3397,7 +3432,7 @@
+                 now = time.monotonic()
+                 if revision == last_revision:
+                     if now - last_keepalive > 10.0:
+-                        self.wfile.write(b": keepalive\n\n")
++                        self.wfile.write(event_zip.encode(b": keepalive\n\n") if event_zip else b": keepalive\n\n")
+                         self.wfile.flush()
+                         last_keepalive = now
+                     continue
+@@ -3409,13 +3444,34 @@
+                     with STATE_STREAM:
+                         revision = STATE_STREAM_REVISION
+                 note_world_viewer()
+-                self.wfile.write(b"data: " + state_snapshot_bytes("world3d") + b"\n\n")
++                event = b"data: " + state_snapshot_bytes("world3d") + b"\n\n"
++                self.wfile.write(event_zip.encode(event) if event_zip else event)
+                 self.wfile.flush()
+                 last_revision = revision
+                 last_sent = time.monotonic()
+                 last_keepalive = last_sent
+         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
+             return
++
++    def send_static_asset(self, asset, content_type):
++        body, zipped = compressed_body(asset.read_bytes(), self.headers.get("Accept-Encoding", ""))
++        etag = '"' + hashlib.sha256(body).hexdigest() + '"'
++        if self.headers.get("If-None-Match") == etag:
++            self.send_response(304)
++            self.send_header("ETag", etag)
++            self.send_header("Cache-Control", "public, no-cache")
++            self.send_header("Vary", "Accept-Encoding")
++            self.end_headers()
++            return
++        self.send_response(200)
++        self.send_header("Content-Type", content_type)
++        self.send_header("Cache-Control", "public, no-cache")
++        self.send_header("ETag", etag)
++        self.send_header("Vary", "Accept-Encoding")
++        if zipped: self.send_header("Content-Encoding", "gzip")
++        self.send_header("Content-Length", str(len(body)))
++        self.end_headers()
++        self.wfile.write(body)
+ 
+     def send_bytes(self, body, content_type, filename=None, status=200):
+         self.send_response(status); self.send_header("Content-Type", content_type)
+@@ -3449,7 +3505,7 @@
+                 return self.send_error(404)
+             asset = Path(__file__).resolve().parent.parent / "nap-3d-scene" / name
+             if not asset.is_file(): return self.send_error(404, "Scene assets missing")
+-            return self.send_bytes(asset.read_bytes(), "text/html; charset=utf-8" if name.endswith(".html") else "application/javascript")
++            return self.send_static_asset(asset, "text/html; charset=utf-8" if name.endswith(".html") else "application/javascript")
+         if handle_assistant(self, p, STATE, LOCK): return
+         if p == "/api/control/replay":
+             if self.client_address[0] not in ("127.0.0.1", "::1"):
+@@ -3475,9 +3531,11 @@
+             finally:
+                 REPLAY_LOCK.release()
+         if p in ("/", "/index.html"):
+-            b = DASHBOARD_HTML.encode()
++            b, zipped = compressed_body(DASHBOARD_HTML.encode(), self.headers.get("Accept-Encoding", ""))
+             self.send_response(200)
+             self.send_header("Content-Type", "text/html; charset=utf-8")
++            self.send_header("Vary", "Accept-Encoding")
++            if zipped: self.send_header("Content-Encoding", "gzip")
+             self.send_header("Cache-Control", "no-cache, no-store")
+             self.send_header("Content-Length", str(len(b)))
+             self.end_headers()
+@@ -3518,7 +3576,11 @@
+             # OSM roads; never changes the control-facing map payload or settings.
+             try:
+                 from server.nap_world_map import world_map_snapshot
+-                self.send_json(world_map_snapshot())
++                payload = world_map_snapshot()
++                known = parse_qs(urlparse(self.path).query).get("geometry_id", [None])[0]
++                if known and known == payload.get("geometry_id") and payload.get("available"):
++                    payload = {"geometry_id": known, "geometry_unchanged": True}
++                self.send_json(payload)
+             except Exception:
+                 self.send_json({"version": 1, "available": False,
+                                 "reason": "world_map_unavailable"}, 503)
+--- a/scene-core.js
++++ b/scene-core.js
+@@ -122,7 +122,7 @@
+     }
+     let inLaneOffsetM = 0;
+     let laneYawDeg = 0;
+-    let laneAvailable = false;
++    let laneAvailable = false, lanePairReliable = false, laneWidthM = null;
+     if (leftEgo && rightEgo && rightEgo.pts[0][1] - leftEgo.pts[0][1] >= 2.4 && rightEgo.pts[0][1] - leftEgo.pts[0][1] <= 5.5) {
+       const yL = leftEgo.pts[0][1], yR = rightEgo.pts[0][1];
+       inLaneOffsetM = -(yL + yR) * 0.5;
+@@ -132,6 +132,8 @@
+       const slopeR = (p2R[1] - p0R[1]) / Math.max(1, p2R[0] - p0R[0]);
+       laneYawDeg = -Math.atan((slopeL + slopeR) * 0.5) * DEG;
+       laneAvailable = true;
++      laneWidthM = yR - yL;
++      lanePairReliable = leftEgo.prob >= .75 && rightEgo.prob >= .75 && laneWidthM >= 2.6 && laneWidthM <= 4.8 && Math.abs(Math.atan(slopeL)-Math.atan(slopeR))*DEG < 5;
+     } else if (((leftEgo == null ? void 0 : leftEgo.prob) || 0) >= 0.65 || ((rightEgo == null ? void 0 : rightEgo.prob) || 0) >= 0.65) {
+       const ref = leftEgo || rightEgo;
+       const expectedHalf = leftEgo ? -1.85 : 1.85;
+@@ -164,7 +166,7 @@
+       roadCenterOffsetM = 1.7 + inLaneOffsetM;
+     }
+     return {
+-      laneAvailable,
++      laneAvailable, lanePairReliable, laneWidthM,
+       roadCenterReliable,
+       leftAdjacent: !!(outerLeft && outerLeft.prob >= 0.65),
+       rightAdjacent: !!(outerRight && outerRight.prob >= 0.65),
+@@ -431,6 +433,9 @@
+       this.selectedWay = null;
+       this.roadPending = null;
+       this.correction = [0, 0];
++      this.visualYaw = 0;
++      this.visualLaneWidth = null;
++      this.visualLaneWay = null;
+     }
+     updateVehicleState(car, laneTelemetry) {
+       this.vehicleState = car;
+@@ -621,7 +626,9 @@
+       }
+       this.previousSpeed=speed;
+       let laneReason = "lane unknown";
+-      const r = this.road;
++      const measuredRoad = this.road;
++      const fittedWidth = measuredRoad && this.visualLaneWay === measuredRoad.way && finite(this.visualLaneWidth) && this.laneTelemetry && this.laneTelemetry.lanePairReliable ? Math.round(this.visualLaneWidth*4)/4*measuredRoad.lanes : null;
++      const r = fittedWidth && measuredRoad.lanes > 0 ? {...measuredRoad, width: clamp(fittedWidth, measuredRoad.width*.8, measuredRoad.width*1.25)} : measuredRoad;
+       if (r && age < 2.5 && Math.abs(angleDeltaDeg(this.heading,r.bearing))<20) {
+         const b = r.bearing * RAD, right = [Math.cos(b), -Math.sin(b)], lateral = (this.filter[0]+this.correction[0] - r.center[0]) * right[0] + (this.filter[1]+this.correction[1] - r.center[1]) * right[1];
+         let lane = null, osmLane = false;
+@@ -659,10 +666,29 @@
+           if(length>8)this.correction=this.correction.map(v=>v*8/length);
+         }
+       }
+-      return { valid: true, offset: this.filter.map((v, i) => v + this.correction[i]), bearing: this.heading, layer: p.layer, age, geometry: this.geometry, source: p.source, headingSource: live ? "livePose relative yaw" : p.headingSource, matchTrusted: !!r, accuracy_m: p.accuracy_m, reason: this.reason, laneReason, coasting: age >= 2.5 };
+-    }
+-  }
+-  MapAnchor.displayRevision='turn_pose_v1';
++      // DISPLAY ONLY: align the matched road's near-field tangent to fresh,
++      // mutually consistent model lane lines. Never alter geographic pose/motion.
++      const laneModel = this.laneTelemetry;
++      const aligned = !!(r && age < 2.5 && r.distance <= 6 && Math.abs(angleDeltaDeg(this.heading, r.bearing)) < 20 && laneModel && laneModel.lanePairReliable && finite(laneModel.laneYawDeg) && Math.abs(angleDeltaDeg(this.heading, r.bearing + laneModel.laneYawDeg)) <= 12);
++      const yawTarget = aligned ? clamp(angleDeltaDeg(this.heading, r.bearing + laneModel.laneYawDeg), -8, 8) : 0;
++      const visualGain = 1-Math.exp(-Math.min(dt,.1)/.45);
++      this.visualYaw += clamp((yawTarget-this.visualYaw)*visualGain, -6*Math.min(dt,.1), 6*Math.min(dt,.1));
++      let displayLaneWidth = null;
++      if (aligned && Number.isInteger(r.lanes) && r.lanes > 0 && finite(laneModel.laneWidthM)) {
++        const mappedWidth = this.road.width/r.lanes;
++        if (laneModel.laneWidthM >= mappedWidth*.8 && laneModel.laneWidthM <= mappedWidth*1.25) {
++          if (this.visualLaneWay !== r.way || !finite(this.visualLaneWidth)) {this.visualLaneWay=r.way;this.visualLaneWidth=mappedWidth;}
++          this.visualLaneWidth += clamp((laneModel.laneWidthM-this.visualLaneWidth)*visualGain, -.3*Math.min(dt,.1), .3*Math.min(dt,.1));
++          displayLaneWidth = this.visualLaneWidth;
++        }
++      }
++      if (aligned) laneReason = "model-aligned road display";
++      return { valid: true, offset: this.filter.map((v, i) => v + this.correction[i]), bearing: (this.heading+this.visualYaw+360)%360,
++        geographicBearing: this.heading, displayLaneAligned: aligned, displayYawCorrectionDeg: this.visualYaw,
++        matchedWay: r ? r.way : null, displayLaneWidthM: displayLaneWidth, layer: p.layer, age, geometry: this.geometry, source: p.source, headingSource: live ? "livePose relative yaw" : p.headingSource, matchTrusted: !!r, accuracy_m: p.accuracy_m, reason: this.reason, laneReason, coasting: age >= 2.5 };
++    }
++  }
++  MapAnchor.displayRevision='model_lane_display_v2';
+   function withExperimental(data, supplied, elapsedMs, enabled) {
+     const off = { available: false, reason: enabled ? "waiting_pixel_scene" : "off" };
+     if (!enabled) return { ...data, experimental: off };
+--- a/scene-view.js
++++ b/scene-view.js
+@@ -822,8 +822,10 @@
+   localStorage.setItem("nap-spatial-map-mode", mapMode);
+   mapModeLabel();
+ };
+-function buildMap(payload, layer) {
+-  const id = payload.geometry_id + ":" + layer + ":" + (night ? "n" : "d");
++function buildMap(payload, layer, alignment={}) {
++  const laneWidth = Number.isFinite(alignment.displayLaneWidthM) ? Math.round(alignment.displayLaneWidthM*4)/4 : null;
++  const laneKey = laneWidth === null ? '' : ':'+alignment.matchedWay+':'+laneWidth;
++  const id = payload.geometry_id + ":" + layer + ":" + (night ? "n" : "d") + laneKey;
+   if (builtMap === id) return;
+   mapRoot.children.slice().forEach((o) => {
+     var _a;
+@@ -839,7 +841,9 @@
+     const pts = (r.points || []).filter((p) => Array.isArray(p) && p.length >= 2 && p.every(Number.isFinite) && Math.abs(p[0]) < 600 && Math.abs(p[1]) < 600).slice(0, 256);
+     if (pts.length < 2) continue;
+     const isPark = !!r.is_parking;
+-    const width = Number.isFinite(r.width_m) ? Math.max(3.2, Math.min(34, r.width_m)) : 5.8;
++    const mappedWidth = Number.isFinite(r.width_m) ? Math.max(3.2, Math.min(34, r.width_m)) : 5.8;
++    // Model width adjusts only the matched roadway, never buildings/other roads.
++    const width = laneWidth !== null && String(r.way_id) === alignment.matchedWay && Number.isInteger(r.lanes_mapped) && r.lanes_mapped > 0 ? Math.max(mappedWidth*.8,Math.min(mappedWidth*1.25,laneWidth*r.lanes_mapped)) : mappedWidth;
+     const targetV = isPark ? pv : v;
+     const targetIdx = isPark ? pIndices : indices;
+     const start = targetV.length / 3;
+@@ -921,10 +925,10 @@
+     try {
+       const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 1500);
+       try {
+-        const r = await fetch("/api/world/" + kind, { cache: "no-store", signal: controller.signal });
++        const r = await fetch("/api/world/" + kind + (kind === "map" && mapAnchor.geometry ? "?geometry_id="+encodeURIComponent(mapAnchor.geometry.geometry_id) : ""), { cache: "no-store", signal: controller.signal });
+         if (r.ok) {
+           const p = await r.json();
+-          if (kind === "map") {mapAnchor.geometryUpdate(p, performance.now());mapMemory.seed(p,Date.now(),performance.now());}
++          if (kind === "map") {if(!p.geometry_unchanged){mapAnchor.geometryUpdate(p, performance.now());mapMemory.seed(p,Date.now(),performance.now());}}
+           else mapAnchor.poseUpdate(p, performance.now());
+         }
+       } finally {
+@@ -1000,7 +1004,7 @@
+   for(const n of nodes.values()){n.visible=!savedMapShowing&&sceneOverlayEnabled();if(savedMapShowing&&n.userData.labelEl)n.userData.labelEl.style.display='none';}
+   if(savedMapShowing){$('selection').style.display='none';if(surroundingsLayer&&surroundingsLayer.mesh)surroundingsLayer.mesh.visible=false;}
+   if (visible) {
+-    buildMap(m.geometry,m.layer);
++    buildMap(m.geometry,m.layer,m);
+     // Hidden foreground geometry must not hide cached roads in low graphics mode.
+     if (!surfaceStencil) for (const node of mapRoot.children) {
+       if (node.material===mapRoadMaterial||node.material===mapParkingMaterial||node.material===mapLineMaterial||node.isLineSegments) node.visible=true;
