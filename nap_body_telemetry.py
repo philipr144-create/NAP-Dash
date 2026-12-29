@@ -1,6 +1,7 @@
 """Receive-only selected body signals; called by the existing telemetry worker."""
 import time
 import math
+from server.scene_gps import GPS_CACHE
 
 MAX_AGE = {0x318: 2.0, 0x45: 2.0, 0x283: 3.0}
 FIELDS = {792: {'DOOR_STATE_FL': [12, 2, 1, 1.0, 0.0], 'DOOR_STATE_FR': [14, 2, 1, 1.0, 0.0], 'DOOR_STATE_RL': [22, 2, 1, 1.0, 0.0], 'DOOR_STATE_RR': [29, 2, 1, 1.0, 0.0], 'BOOT_STATE': [46, 2, 1, 1.0, 0.0], 'DOOR_STATE_FrontTrunk': [50, 2, 1, 1.0, 0.0], 'BC_headLightLStatus': [55, 2, 0, 1.0, 0.0], 'BC_headLightRStatus': [57, 2, 0, 1.0, 0.0], 'BC_indicatorLStatus': [59, 2, 0, 1.0, 0.0], 'BC_indicatorRStatus': [61, 2, 0, 1.0, 0.0]}, 69: {'HiBmLvr_Stat': [18, 2, 1, 1.0, 0.0], 'WprWashSw_Psd': [20, 2, 1, 1.0, 0.0], 'HrnSw_Psd': [30, 2, 1, 1.0, 0.0], 'WprSw6Posn': [48, 3, 1, 1.0, 0.0]}, 643: {'AirTemp_Insd': [47, 8, 0, 0.25, 0.0], 'AirTemp_Outsd': [63, 8, 0, 0.5, -40.0], 'LoBm_On_Rq': [32, 1, 0, 1.0, 0.0], 'HiBm_On': [33, 1, 0, 1.0, 0.0], 'Hrn_On': [26, 1, 0, 1.0, 0.0], 'LgtSens_Night': [22, 1, 0, 1.0, 0.0]}}
@@ -84,6 +85,7 @@ class BodyCanReceiver:
             source_time = event.logMonoTime / 1e9
             age = time.monotonic() - source_time
             if math.isfinite(source_time) and 0 <= age <= .5:
+                GPS_CACHE.ingest(event.can, source_time)
                 ingest(cache, event.can, now=source_time)
 
 

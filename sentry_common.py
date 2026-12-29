@@ -17,6 +17,8 @@ WORKER_STATUS = Path('/dev/shm/nap_sentry_worker.json')
 ROOT = Path('/data/nap_sentry/events')
 CONFIG = Path('/data/nap_sentry/config.json')
 POLICY = Path('/data/nap_sentry/policy.json')
+PREVIEW_ROOT = Path('/dev/shm/nap_sentry_preview')
+HEALTH = Path('/dev/shm/nap_sentry_health.json')
 CAMERAS = ('road','wideRoad','driver')
 
 def video_suffix(camera='road', partial=False):
@@ -27,11 +29,11 @@ def video_suffix(camera='road', partial=False):
 RETENTION_SECONDS = 24 * 60 * 60
 DEFAULTS = dict(auto_arm=1, cabin_motion=0, bump_detection=1, bump_threshold_g=.35, prebuffer_seconds=10, analysis_fps=2, pixel_threshold=10, changed_fraction=.008, confirmation_frames=2,
                 brightness_jump=25, clip_seconds=30, max_clip_seconds=120, cooldown_seconds=15,
-                storage_mb=512, reserve_mb=1024, warn_c=70, suspend_c=75, armed_minutes=30,
+                storage_mb=2048, reserve_mb=2048, retention_hours=24, warn_c=70, suspend_c=75, armed_minutes=30,
                 width=640, height=360, fps=10, bitrate=500000)
 LIMITS = dict(auto_arm=(0,1), cabin_motion=(0,1), bump_detection=(0,1), bump_threshold_g=(.15,1.5), prebuffer_seconds=(0,20), analysis_fps=(1,2), pixel_threshold=(8,80), changed_fraction=(.005,.5), confirmation_frames=(2,6),
               brightness_jump=(10,60), clip_seconds=(10,60), max_clip_seconds=(30,180), cooldown_seconds=(5,120),
-              storage_mb=(64,2048), reserve_mb=(512,4096), warn_c=(45,70), suspend_c=(50,75), armed_minutes=(5,120),
+              storage_mb=(64,8192), reserve_mb=(512,4096), retention_hours=(1,168), warn_c=(45,70), suspend_c=(50,75), armed_minutes=(5,120),
               width=(320,1280), height=(240,720), fps=(5,15), bitrate=(200000,2000000))
 
 def validate_config(changes, base=None):
@@ -120,7 +122,7 @@ class Store:
                 continue
             d=read(p)
             if d.get('id') == p.stem and re.fullmatch(r'[0-9a-f]{32}',p.stem):
-                d['expires_at']=None if d.get('protected') else d.get('timestamp',0)+RETENTION_SECONDS
+                d['expires_at']=None if d.get('protected') else d.get('timestamp',0)+config()['retention_hours']*3600
                 rows.append(d)
         return sorted(rows,key=lambda x:x.get('timestamp',0),reverse=True)
     def usage(self):
@@ -133,7 +135,7 @@ class Store:
     def prune(self, cfg):
         with self.locked():
             # Age expiry is independent of quota, arming, or a connected browser.
-            cutoff=time.time()-RETENTION_SECONDS
+            cutoff=time.time()-cfg.get('retention_hours',24)*3600
             for d in self.events():
                 if d.get('timestamp',0)<=cutoff and not d.get('protected') and d.get('state') not in ('recording','finalizing'):
                     self._delete(d['id'])
@@ -145,7 +147,7 @@ class Store:
                     self._delete(d['id']);usage=self.usage()
             return usage['used_bytes'] < cfg['storage_mb']*1048576 and usage['free_bytes'] > cfg['reserve_mb']*1048576 and usage['event_count'] < 1000
     def _delete(self, ident):
-        for suffix in ('.json','.jpg','.mp4','.partial.h264','.partial.mp4',
+        for suffix in ('.json','.jpg','.wideRoad.jpg','.driver.jpg','.mp4','.partial.h264','.partial.mp4',
                        '.wideRoad.mp4','.wideRoad.partial.h264','.wideRoad.partial.mp4',
                        '.driver.mp4','.driver.partial.h264','.driver.partial.mp4'):
             self.path(ident,suffix).unlink(missing_ok=True)
@@ -201,7 +203,9 @@ class Store:
             except Exception as e:
                 track.update(state='failed',error=str(e)[:160])
             finally:
-                raw.unlink(missing_ok=True);part.unlink(missing_ok=True)
+                
+                if track.get('state')=='ready':raw.unlink(missing_ok=True)
+                part.unlink(missing_ok=True)
         starts=[t['start_mono_ns'] for t in tracks.values() if t.get('start_mono_ns')]
         if starts:
             origin=min(starts)
@@ -211,12 +215,36 @@ class Store:
         if ready<len(tracks):d['error']='One or more cameras unavailable; available views preserved'
         d['protected']=read(self.path(d['id'],'.json')).get('protected',d['protected'])
         self.metadata(d)
+        atomic(HEALTH,dict(last_event_id=d['id'],last_saved_at=time.time() if ready else read(HEALTH).get('last_saved_at'),complete=d['complete'],error=d.get('error',''),cameras={c:t.get('state') for c,t in tracks.items()}))
     def recover(self, cfg):
         for d in self.events():
             if d.get('state') in ('recording','finalizing'):
                 self.finalize(d,d.get('fps',cfg['fps']),True)
         # Only Sentry-owned partial files inside this dedicated directory.
         for p in self.root.glob('*.partial.*'):
-            if not p.is_symlink():
+            if not p.is_symlink() and not p.name.endswith('.h264'):
                 p.unlink(missing_ok=True)
         self.prune(cfg)
+
+
+def network_profile():
+    """Use the actual default route, not the presence of an associated Wi-Fi radio."""
+    try:
+        routes=[]
+        for line in Path('/proc/net/route').read_text().splitlines()[1:]:
+            row=line.split()
+            if len(row)>7 and row[1]=='00000000' and int(row[3],16)&1:
+                routes.append((int(row[6]),row[0]))
+        interface=min(routes)[1] if routes else ''
+    except (OSError,ValueError):interface=''
+    mode='wifi' if interface.startswith(('wlan','eth','en')) else 'cellular' if interface.startswith(('wwan','rmnet','ppp')) else 'unknown'
+    return dict(mode=mode,interface=interface,metered=mode!='wifi')
+
+def preview_path(camera):
+    if camera not in CAMERAS:raise ValueError('Invalid camera')
+    return PREVIEW_ROOT/(camera+'.jpg')
+
+def atomic_bytes(path,data):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    tmp=path.with_name(path.name+'.tmp-'+str(os.getpid()))
+    tmp.write_bytes(data);tmp.replace(path)

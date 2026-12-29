@@ -30,6 +30,33 @@ def number(value):
         pass
     return None
 
+def comm_issue_record(payload, mono_ns, segment_s):
+    """Expose logged evidence, without recomputing or changing safety checks."""
+    if not isinstance(payload, dict):
+        return None
+    evidence = payload.get('msg')
+    if isinstance(evidence, dict):
+        if evidence.get('event') != 'commIssue':
+            return None
+    elif evidence == 'commIssue':
+        evidence = payload
+    else:
+        return None
+    raw = {}
+    clipped = False
+    for key in ('invalid', 'not_alive', 'not_freq_ok'):
+        values = evidence.get(key)
+        if not isinstance(values, list) or any(not isinstance(v, str) for v in values):
+            return None
+        clipped |= len(values) > 64 or any(len(v) > 90 for v in values)
+        raw[key] = [v[:90] for v in values[:64]]
+    return dict(raw, log_mono_time_ns=int(mono_ns), segment_s=round(segment_s, 3),
+                timestamp=payload.get('created') if type(payload.get('created')) in (int, float) and math.isfinite(payload['created']) else None,
+                ignored_alert_debug={k: [v for v in values if v == 'alertDebug'] for k, values in raw.items()},
+                other_reported_streams={k: [v for v in values if v != 'alertDebug'] for k, values in raw.items()},
+                truncated=clipped)
+
+
 def replay_path_flag(value):
     if value not in ('true', 'false'):
         raise ValueError('include_model_path must be true or false')
@@ -73,6 +100,7 @@ def replay(segment, source="qlog", start_s=0., end_s=60., sample_hz=2., include_
     start = time.monotonic()
     first = None
     events = []
+    comm_issues = []
     samples = []
     previous = {}
     services = {}
@@ -116,7 +144,7 @@ def replay(segment, source="qlog", start_s=0., end_s=60., sample_hz=2., include_
             service = msg.which()
             if service not in (
                 "carState", "selfdriveState", "controlsState",
-                "carControl", "pandaStates", "onroadEvents", "can", "modelV2", "drivingModelData", "logMessage"
+                "carControl", "pandaStates", "onroadEvents", "can", "modelV2", "drivingModelData", "logMessage", "errorLogMessage"
             ):
                 continue
             mono = msg.logMonoTime / 1e9
@@ -207,9 +235,18 @@ def replay(segment, source="qlog", start_s=0., end_s=60., sample_hz=2., include_
             elif service == 'drivingModelData':
                 values = {'driving_model': {'frame_id': get(data, 'frameId'),
                           'desired_curvature': number(get(get(data, 'action'), 'desiredCurvature'))}}
-            elif service == 'logMessage':
+            elif service in ('logMessage', 'errorLogMessage'):
                 try:
-                    text = json.loads(str(data)).get('msg', '')
+                    payload = json.loads(str(data))
+                    diagnostic = comm_issue_record(payload, msg.logMonoTime, t)
+                    if diagnostic is not None and start_s <= t <= end_s:
+                        if len(comm_issues) < 64:
+                            comm_issues.append(diagnostic)
+                        else:
+                            truncated = True
+                    text = payload.get('msg', '')
+                    if not isinstance(text, str):
+                        text = ''
                 except (ValueError, TypeError, AttributeError):
                     text = str(data)
                 if any(tag in text for tag in ('NAV intent', 'NAP turn', 'NAP_CITY_TURN', 'NAP_TURN_LONG')):
@@ -273,6 +310,9 @@ def replay(segment, source="qlog", start_s=0., end_s=60., sample_hz=2., include_
         "log_start_mono": first,
         "services": services,
         "scanned": scanned,
+        "comm_issues": comm_issues,
+        "comm_issue_note": "Raw selfdrived diagnostics. alertDebug is ignored for valid/alive/frequency checks in the inspected installed source; other streams may also be ignored by configuration. Historical source may differ. timestamp is the logged created value, or null; log_mono_time_ns is the recording timestamp. Missing records do not prove no communication fault.",
+        "comm_issue_limit": 64,
         "events": events,
         "samples": samples,
         "truncated": truncated,

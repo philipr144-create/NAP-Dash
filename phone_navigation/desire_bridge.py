@@ -15,7 +15,18 @@ class DesireBridge:
         self.last_error = None
         self.clear('Navigation server restarted; influence defaults off')
 
+    def _easy_trip_owns_nav(self):
+        if self.path.name != 'nap_navigation_desire.json':
+            return False
+        try:
+            data = json.loads(Path('/data/nap_easy_trip_config.json').read_text(encoding='utf-8'))
+            return isinstance(data, dict) and data.get('enabled') is True
+        except Exception:
+            return False
+
     def write(self, state):
+        if self._easy_trip_owns_nav():
+            return
         name = None
         try:
             with tempfile.NamedTemporaryFile(mode='w', dir=self.path.parent,

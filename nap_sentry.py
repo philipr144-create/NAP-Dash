@@ -8,9 +8,10 @@ import time
 import uuid
 from pathlib import Path
 from urllib.request import Request, urlopen
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 from server import sentry_common as common
 from server.sentry_page import PAGE
+from server import sentry_alerts
 
 TOKEN = Path('/data/nap_sentry_pin')
 CAMERAS = ['road','wideRoad','driver']
@@ -43,6 +44,7 @@ class Sentry:
         self.lock=threading.RLock();self.cfg=common.config();self.store=common.Store()
         self.deadline=self.heartbeat=self.armed_until=self.transient_until=0
         self.reason='Waiting for safety telemetry';self.safe=False;self.negotiating=False
+        self.viewer_metered=False;self.preview_sent={};self.test_alert_id='';self.network=common.network_profile();self.alerts=sentry_alerts.Alerts();self.alerts.query_handler=self.incoming_query;self.alert_conditions={};self.alert_since={};self.alert_boot=time.monotonic()
         self.motion=True;self.snapshot_id='';self.record_id='';self.stop_seq=0
         self.metrics={};self.suspended=False;self.activity_start=0;self.last_sensor=0
         policy=common.read(common.POLICY)
@@ -57,6 +59,7 @@ class Sentry:
         self.token=TOKEN.read_text().strip()
         if len(self.token)!=6 or not self.token.isascii() or not self.token.isdigit():
             raise ValueError('NAP Sentry PIN must contain six digits')
+        self.alerts.start()
     def off(self):
         self.deadline=self.heartbeat=self.armed_until=self.transient_until=0
         self.record_id=self.snapshot_id='';self.stop_seq+=1;self.activity_start=0
@@ -105,7 +108,7 @@ class Sentry:
                     safe=self.safe,reason=self.reason or ('Camera/monitor stopped; Resume monitoring or next drive required' if self.fault_blocked else ''),warning=self.metrics.get('max_c',0)>=self.cfg['warn_c'],
                     remaining=max(0,int(self.deadline-now)),armed_remaining=None if self.auto_armed else max(0,int(self.armed_until-now)),
                     auto_enabled=bool(self.cfg['auto_arm']),auto_armed=self.auto_armed,paused=self.pause_auto,
-                    fault_blocked=self.fault_blocked,retention_hours=24,
+                    fault_blocked=self.fault_blocked,retention_hours=self.cfg.get('retention_hours',24),network=self.network,notifications=sentry_alerts.public_status(),recording_health=common.read(common.HEALTH),
                     auto_ready_in=max(0,int(self.resume_wait-(now-self.safe_since))) if self.safe_since is not None else None,
                     camera=bool(w.get('camera')),recording=recording,worker=w,metrics=self.metrics,storage=storage,config=self.cfg)
     def sensors(self,ds):
@@ -123,17 +126,60 @@ class Sentry:
                 if -20<c<120:sensors[(zone/'type').read_text().strip()]=round(c,1)
             except (OSError,ValueError):pass
         return sensors
+    def incoming_query(self,command):
+        with self.lock:
+            if command=='HELP':return 'STATUS, SENTRY, SNAPSHOT (3 photos), BATTERY, BMS, CAR, WIFI STATUS, WIFI LIST. SNOOZE = 1 hour; SNOOZE 3H or 30M; SNOOZE STATUS; RESUME. Recording continues during snooze. Only your registered number can query.'
+            if command=='SNAPSHOT':
+                if not self.safe:return 'Snapshot unavailable: '+(self.reason or 'vehicle must be parked')
+                self.snapshot_id=uuid.uuid4().hex;self.test_alert_id=self.snapshot_id;self.transient_until=max(self.transient_until,time.monotonic()+15)
+                return None
+            w=self.worker();network=self.network
+            if command=='SENTRY':return 'Sentry '+('armed' if self.armed_until>time.monotonic() else 'disarmed')+'. Cameras '+str(sum(bool(x.get('available')) for x in w.get('cameras',{}).values()))+'/3. '+str(self.store.usage()['event_count'])+' retained events. '+(w.get('error') or self.reason or 'No current fault.')
+            return 'NAP '+network.get('mode','unknown')+'. Temperature '+str(self.metrics.get('max_c','unknown'))+' C. Sentry '+('armed' if self.armed_until>time.monotonic() else 'disarmed')+'. '+(self.reason or 'Monitoring permitted.')
+    def _alert_usage(self):
+        # Alerts only need byte totals. Leave event decoding to history and retention.
+        import shutil
+        used = 0
+        with os.scandir(self.store.root) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        used += entry.stat(follow_symlinks=False).st_size
+                except FileNotFoundError:
+                    pass  # A clip was finalized or expired during the scan.
+        return dict(used_bytes=used, free_bytes=shutil.disk_usage(self.store.root).free)
+
+    def check_alerts(self,now):
+        if now-self.alert_boot<30:return
+        w=self.worker();health=common.read(common.HEALTH);usage=self._alert_usage()
+        active=bool(self.armed_until or self.deadline or self.fault_blocked)
+        conditions={
+          'recording_failure':(bool(health and not health.get('complete',True)), 'A recording has a failed camera. Open Sentry to review.'),
+          'monitor_unavailable':(active and (self.fault_blocked or not w.get('camera')), 'Sentry camera monitoring is unavailable. Open Sentry to check and resume.'),
+          'temperature':(bool(self.metrics.get('max_c',0)>=self.cfg['warn_c']), 'Comma temperature is high; monitoring may reduce activity or suspend.'),
+          'storage':(usage['free_bytes']<self.cfg['reserve_mb']*1048576 or usage['used_bytes']>=self.cfg['storage_mb']*1048576, 'Sentry storage allowance or free-space reserve reached.'),
+          'connection':(self.network.get('mode')=='unknown', 'No usable internet default route. Local recordings continue when armed.')}
+        for kind,(bad,message) in conditions.items():
+            if not bad:
+                self.alert_since.pop(kind,None);self.alert_conditions[kind]=False;continue
+            self.alert_since.setdefault(kind,now)
+            delay=60 if kind=='connection' else 10
+            if now-self.alert_since[kind]>=delay and not self.alert_conditions.get(kind):
+                if self.alerts.system(kind,message,snapshot=True):self.alert_conditions[kind]=True
     def watch(self):
         from cereal import messaging
         from openpilot.common.params import Params
         params=Params();sm=messaging.SubMaster(['deviceState','pandaStates','peripheralState'])
+        onroad_idle = False
+        drive_seen = False
         while True:
             try:
+                # While suspended, only watch for a return to parked operation.
+                if onroad_idle:
+                    time.sleep(.5)
                 sm.update(200)
                 with self.lock:
                     now=time.monotonic();ds=sm['deviceState']
-                    if now-self.last_prune>=60:
-                        self.store.prune(self.cfg);self.last_prune=now
                     self.reason=safety(sm,now,self.cfg)
                     shutting_down=params.get_bool('DoShutdown') or params.get_bool('DoReboot')
                     onroad=params.get_bool('IsOnroad')
@@ -142,6 +188,29 @@ class Sentry:
                     if shutting_down or onroad:
                         self.reason='Vehicle starting or device shutting down'
                     self.safe=not self.reason
+                    if onroad or driving:
+                        self.safe=False
+                        if not onroad_idle or self.deadline or self.armed_until or self.transient_until:
+                            self.suspended=True
+                            self.off()
+                            self.alert_since.clear()
+                            self.alert_conditions.clear()
+                        if driving and not drive_seen:
+                            self.update_auto(now,parked=False,driving=True)
+                            drive_seen=True
+                        onroad_idle=True
+                        continue
+                    if onroad_idle:
+                        # Do not re-arm on stale inputs at the ignition edge.
+                        if not fresh:
+                            continue
+                        self.safe_since=None
+                        onroad_idle=drive_seen=False
+                    if now-self.last_prune>=60:
+                        self.store.prune(self.cfg);self.last_prune=now
+                    self.network=common.network_profile()
+                    if bool(getattr(ds,'networkMetered',False)):self.network['metered']=True
+                    if self.viewer_metered:self.network=dict(self.network,metered=True)
                     self.metrics.update(max_c=round(float(ds.maxTempC),1),thermal=str(ds.thermalStatus),supply_mv=int(sm['peripheralState'].voltage))
                     if now-self.last_sensor>5:
                         self.last_sensor=now;self.metrics['sensors']=self.sensors(ds)
@@ -150,6 +219,8 @@ class Sentry:
                             mv,ma=HARDWARE.get_voltage(),HARDWARE.get_current()
                             self.metrics.update(input_mv=mv,input_ma=ma,input_w=round(mv*ma/1e6,2))
                         except Exception:self.metrics['input_w']=None
+                    try:self.check_alerts(now)
+                    except Exception:pass  # Alert failures must not suspend monitoring.
                     self.update_auto(now,parked=bool(fresh and not driving and not onroad and not shutting_down),driving=driving)
                     if not self.safe:
                         if self.deadline or self.armed_until or self.transient_until:self.suspended=True
@@ -173,7 +244,7 @@ class Sentry:
                             self.suspended=True;self.fault_blocked=True;self.save_policy();self.off();continue
                         effective=dict(self.cfg)
                         if self.metrics['max_c']>=self.cfg['warn_c']:effective['analysis_fps']=1
-                        common.atomic(common.LEASE,dict(until=now+3,deadline=until,live=bool(self.deadline),armed=bool(self.armed_until),motion=self.motion,snapshot=self.snapshot_id,record_request=self.record_id,stop_seq=self.stop_seq,config=effective))
+                        common.atomic(common.LEASE,dict(until=now+3,deadline=until,live=bool(self.deadline),armed=bool(self.armed_until),motion=self.motion,snapshot=self.snapshot_id,record_request=self.record_id,stop_seq=self.stop_seq,config=effective,network=self.network,test_alert=self.test_alert_id))
                     else:
                         self.activity_start=0;common.LEASE.unlink(missing_ok=True)
             except Exception:
@@ -184,6 +255,12 @@ class Sentry:
         suffix='.jpg' if kind=='thumbnail' else common.video_suffix(kind[6:] if kind.startswith('video-') else 'road')
         path=self.store.path(ident,suffix)
         if not path.is_file():return h.send_json({'error':'Evidence unavailable'},404)
+        if kind=='thumbnail' and getattr(self,'network',{}).get('metered',True):
+            import io
+            from PIL import Image
+            with Image.open(path) as image:
+                image=image.convert('RGB');image.thumbnail((480,360));out=io.BytesIO();image.save(out,format='JPEG',quality=60);body=out.getvalue()
+            h.send_response(200);h.send_header('Content-Type','image/jpeg');h.send_header('Content-Length',str(len(body)));h.send_header('Cache-Control','no-store');h.end_headers();h.wfile.write(body);return
         size=path.stat().st_size;start=0;end=size-1;partial=False
         requested=h.headers.get('Range','')
         if requested:
@@ -209,7 +286,11 @@ class Sentry:
             h.send_bytes(PAGE.encode(),'text/html; charset=utf-8');return True
         if not path.startswith('/api/sentry/'):
             return False
-        if not secrets.compare_digest(h.headers.get('Authorization',''),'Bearer '+self.token):
+        auth_hdr = h.headers.get('Authorization', '')
+        token = auth_hdr.partition('Bearer ')[2].strip() if 'Bearer ' in auth_hdr else ''
+        if not token:
+            token = parse_qs(urlparse(h.path).query).get('token', [''])[0].strip()
+        if not secrets.compare_digest(token, self.token):
             h.send_json({'error':'Sentry PIN required'},401);return True
         origin=h.headers.get('Origin')
         if origin and urlparse(origin).netloc!=h.headers.get('Host'):
@@ -219,6 +300,19 @@ class Sentry:
             if h.command=='GET':
                 if op=='status':
                     with self.lock:h.send_json(self.status())
+                elif op=='notifications':h.send_json(sentry_alerts.public_status())
+                elif op.startswith('preview/'):
+                    camera=op.split('/')[-1]
+                    image=common.preview_path(camera)
+                    if not common.enabled(resource='live') or not image.exists() or time.time()-image.stat().st_mtime>3:
+                        h.send_json({'error':'Live preview unavailable; start live view'},409)
+                    else:
+                        now=time.monotonic();interval=.85 if self.network.get('metered',True) else .4
+                        if now-self.preview_sent.get(camera,0)<interval:
+                            h.send_response(204);h.send_header('Cache-Control','no-store');h.end_headers()
+                        else:
+                            self.preview_sent[camera]=now
+                            data=image.read_bytes();h.send_response(200);h.send_header('Content-Type','image/jpeg');h.send_header('Content-Length',str(len(data)));h.send_header('Cache-Control','no-store');h.end_headers();h.wfile.write(data)
                 elif op=='events':h.send_json({'events':self.store.events()[:1000],'storage':self.store.usage()})
                 elif op.startswith('media/'):
                     parts=op.split('/')
@@ -233,7 +327,9 @@ class Sentry:
             if not isinstance(body,dict):raise ValueError('JSON object required')
             with self.lock:
                 now=time.monotonic()
-                if op=='stop':self.deadline=0
+                if op=='notifications':
+                    h.send_json(sentry_alerts.configure(body));return True
+                elif op=='stop':self.deadline=0;self.viewer_metered=False
                 elif op=='disarm':
                     self.pause_auto=True;self.save_policy();self.off();self.suspended=False
                 elif op=='auto':
@@ -258,11 +354,13 @@ class Sentry:
                 elif op=='ping':
                     if not self.deadline or now>=self.deadline:raise ValueError('Live session expired')
                     self.heartbeat=now
-                elif op in ('start','arm','snapshot','record_start','offer'):
+                elif op in ('start','arm','snapshot','record_start','offer','notification_test'):
                     if not self.safe:raise ValueError(self.reason)
                     if now<self.cooldown:raise ValueError('Please wait five seconds before starting again')
                     self.suspended=False
                     if op=='start':
+                        if type(body.get('metered',False)) is not bool:raise ValueError('Boolean required')
+                        self.viewer_metered=body.get('metered',False)
                         if not self.deadline:self.deadline=now+MAX_SESSION
                         self.heartbeat=now
                     elif op=='arm':
@@ -270,6 +368,9 @@ class Sentry:
                         if not self.armed_until:
                             self.auto_armed=bool(self.cfg['auto_arm'])
                             self.armed_until=now+(60 if self.auto_armed else self.cfg['armed_minutes']*60)
+                    elif op=='notification_test':
+                        if not sentry_alerts.public_status()['enabled']:raise ValueError('Connect and enable notifications first')
+                        self.snapshot_id=uuid.uuid4().hex;self.test_alert_id=self.snapshot_id;self.transient_until=max(self.transient_until,now+15)
                     elif op=='snapshot':self.snapshot_id=uuid.uuid4().hex;self.transient_until=max(self.transient_until,now+15)
                     elif op=='record_start':
                         if self.record_id or self.worker().get('recording'):raise ValueError('Recording already requested or active')

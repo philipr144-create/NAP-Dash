@@ -60,8 +60,26 @@ def jpeg(gray):
     out=io.BytesIO();Image.fromarray(gray).resize((640,360)).save(out,format='JPEG',quality=75)
     return out.getvalue()
 
+def color_jpeg(buf,width=1280,quality=85):
+    """Sample the real NV12 image, including stride and padded UV offset."""
+    import numpy as np
+    from PIL import Image
+    w=min(width,buf.width);h=max(2,round(buf.height*w/buf.width))
+    xs=np.minimum((np.arange(w)*buf.width/w).astype(int),buf.width-1)
+    ys=np.minimum((np.arange(h)*buf.height/h).astype(int),buf.height-1)
+    raw=np.frombuffer(buf.data,dtype=np.uint8)
+    y=raw[ys[:,None]*buf.stride+xs[None,:]].astype(np.float32)
+    uv=buf.uv_offset+(ys[:,None]//2)*buf.stride+(xs[None,:]//2)*2
+    u=raw[uv].astype(np.float32)-128;v=raw[uv+1].astype(np.float32)-128
+    y=1.164383*(y-16)
+    rgb=np.stack((y+1.596027*v,y-.391762*u-.812968*v,y+2.017232*u),axis=-1)
+    out=io.BytesIO();Image.fromarray(np.clip(rgb,0,255).astype(np.uint8)).save(out,format='JPEG',quality=quality)
+    return out.getvalue()
+
 class Worker:
     def __init__(self):
+        from server.sentry_alerts import Alerts
+        self.alerts=Alerts();self.image_buffers={};self.preview_times={};self.preview_error='';self.snapshot_error=''
         self.store=common.Store();self.cfg=common.config();self.detector=Detector()
         self.detectors={c:Detector() for c in common.CAMERAS}
         self.files={};self.camera_frames={};self.camera_status={};self.trigger_camera=None;self.last_trigger_wall=None
@@ -78,6 +96,29 @@ class Worker:
             self.detectors[camera]=Detector()
             return False,0.,False
         return self.detectors[camera].update(gray,self.cfg)
+    def snapshot(self,camera='road'):
+        self.snapshot_error=''
+        buf=self.image_buffers.get(camera)
+        try:
+            if buf is None:raise ValueError('Camera unavailable for color snapshot')
+            if time.monotonic()-self.camera_status.get(camera,{}).get('mono',0)>3:raise ValueError('Snapshot camera frame is stale')
+            return color_jpeg(buf)
+        except Exception as e:
+            self.snapshot_error=str(e)[:160]
+            return jpeg(self.gray) if self.gray is not None else None
+    def snapshot_bundle(self):
+        from PIL import Image,ImageDraw
+        images={};states={}
+        for camera in common.CAMERAS:
+            try:
+                buf=self.image_buffers.get(camera)
+                if buf is None or time.monotonic()-self.camera_status.get(camera,{}).get('mono',0)>3:raise ValueError('No fresh camera frame')
+                images[camera]=color_jpeg(buf);states[camera]='available'
+            except Exception:
+                image=Image.new('RGB',(640,360),(20,20,20));draw=ImageDraw.Draw(image)
+                draw.text((25,145),camera+' camera unavailable. No current frame.',fill='white')
+                out=io.BytesIO();image.save(out,format='JPEG',quality=80);images[camera]=out.getvalue();states[camera]='unavailable'
+        return images,states
     def event_metadata(self):
         self.event['protected']=common.read(self.store.path(self.event['id'],'.json')).get('protected',self.event['protected'])
         self.store.metadata(self.event)
@@ -93,13 +134,17 @@ class Worker:
         if now < self.cooldown and kind!='bump':
             return
         try:
-            self.event=self.store.create(kind,jpeg(self.gray) if self.gray is not None else None,self.cfg)
+            camera=self.trigger_camera if kind=='motion' else 'road'
+            thumbnail=self.snapshot(camera)
+            self.event=self.store.create(kind,thumbnail,self.cfg)
             self.event.update(fps=self.cfg['fps'],width=self.cfg['width'],height=self.cfg['height'],trigger_camera=self.trigger_camera if kind=='motion' else None,triggers=[kind],trigger_mono_ns=int(now*1e9),bump_peak_g=round(self.bump.current_g,3) if kind=='bump' else None,cameras={c:dict(state='recording',frames=0) for c in common.CAMERAS})
             self.event_metadata()
             self.files={c:self.store.path(self.event['id'],common.video_suffix(c,True)).open('wb') for c in common.CAMERAS}
             self.file=self.files['road'];self.camera_frames={c:0 for c in common.CAMERAS}
             self.record_start=now;self.until=now+self.cfg['clip_seconds'];self.last_packet=now;self.frames=0
             self.error=''
+            try:self.alerts.enqueue(self.event)
+            except Exception:self.error='Alert queue unavailable; recording continues'
             if self.buffer_enabled:
                 for camera,ring in self.rings.items():
                     for packet in ring.snapshot(int(now*1e9),self.cfg['prebuffer_seconds']):
@@ -163,7 +208,7 @@ class Worker:
             self.bump.reset()
     def status(self):
         now=time.monotonic()
-        common.atomic(common.WORKER_STATUS,dict(mono=now,camera=now-self.last_frame<3,frame_age_s=round(now-self.last_frame,1),recording=bool(self.event),event_id=self.event['id'] if self.event else None,motion_score=round(self.score,4),brightness_change=self.brightness,error=self.error,frames=self.frames,last_manual=self.last_manual,last_snapshot=self.last_snapshot,cameras=self.camera_status,trigger_camera=self.trigger_camera,last_trigger_at=self.last_trigger_wall,bump=self.bump.status(time.monotonic_ns(),self.bump_enabled),buffer=dict(enabled=self.buffer_enabled,seconds={c:round(min(self.cfg['prebuffer_seconds'],r.seconds()),1) for c,r in self.rings.items()},bytes=sum(r.bytes for r in self.rings.values()))))
+        common.atomic(common.WORKER_STATUS,dict(mono=now,camera=now-self.last_frame<3,frame_age_s=round(now-self.last_frame,1),recording=bool(self.event),event_id=self.event['id'] if self.event else None,motion_score=round(self.score,4),brightness_change=self.brightness,error=self.error,snapshot_error=self.snapshot_error,preview_error=self.preview_error,frames=self.frames,last_manual=self.last_manual,last_snapshot=self.last_snapshot,cameras=self.camera_status,trigger_camera=self.trigger_camera,last_trigger_at=self.last_trigger_wall,bump=self.bump.status(time.monotonic_ns(),self.bump_enabled),buffer=dict(enabled=self.buffer_enabled,seconds={c:round(min(self.cfg['prebuffer_seconds'],r.seconds()),1) for c,r in self.rings.items()},bytes=sum(r.bytes for r in self.rings.values()))))
     def run(self):
         from cereal import messaging
         from msgq.visionipc import VisionIpcClient, VisionStreamType
@@ -206,9 +251,19 @@ class Worker:
                             prior['available']=now-prior.get('mono',0)<3
                             self.camera_status[camera]=prior
                             continue
+                        self.image_buffers[camera]=buf
                         gray=frame_gray(buf)
+                        if d.get('live') or camera=='road':
+                            metered=(d.get('network') or common.network_profile()).get('metered',True)
+                            interval=(1 if metered else .5) if d.get('live') else 5
+                            if now-self.preview_times.get(camera,0)>=interval:
+                                try:
+                                    common.atomic_bytes(common.preview_path(camera),color_jpeg(buf,480 if metered else 960,55 if metered else 75))
+                                    self.preview_times[camera]=now;self.preview_error=''
+                                except Exception as e:self.preview_error=str(e)[:160]
                         if camera=='road':
                             self.last_frame=now;self.gray=gray
+                            if self.error=='Front camera frames unavailable':self.error=''
                         hit,score,brightness=self.analyze(camera,gray,d.get('armed') and d.get('motion'))
                         prior=self.camera_status.get(camera,{})
                         self.camera_status[camera]=dict(available=True,detection_enabled=bool(d.get('armed') and d.get('motion') and (camera!='driver' or self.cfg.get('cabin_motion',0))),mono=now,score=round(score,4),peak=max(score,prior.get('peak',0)),luma=round(float(gray.mean()),1),brightness_change=brightness,confirmations=self.detectors[camera].consecutive)
@@ -220,7 +275,13 @@ class Worker:
                     snap=d.get('snapshot')
                     if snap and snap!=self.last_snapshot and self.gray is not None:
                         self.last_snapshot=snap
-                        try:self.store.create('snapshot',jpeg(self.gray),self.cfg)
+                        try:
+                            images,states=self.snapshot_bundle()
+                            event=self.store.create('snapshot',images['road'],self.cfg)
+                            for camera in ('wideRoad','driver'):
+                                common.atomic_bytes(self.store.path(event['id'],'.'+camera+'.jpg'),images[camera])
+                            event['snapshot_cameras']=states;self.store.metadata(event)
+                            if d.get('test_alert')==snap:self.alerts.enqueue(event,test=True)
                         except Exception as e:self.error=str(e)
                 manual=d.get('record_request')
                 if manual and manual!=self.last_manual:
@@ -244,7 +305,7 @@ class Worker:
         finally:
             self.finish('security stopped')
             if self.finalizer is not None:self.finalizer.shutdown(wait=True)
-            self.status();lock.close()
+            self.status();self.alerts.stop();lock.close()
 
 def main():
     Worker().run()

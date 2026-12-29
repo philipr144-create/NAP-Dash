@@ -15,7 +15,13 @@ from .vehicle_snapshot import wheel_speed as wheel_speed_sample, yaw_rate as yaw
 from .navigation_timing import ProgressTiming, ManeuverCompletion
 from .position_observer import PositionObserver, observation_snapshot
 from .segment_match import nearest_segment
-from .tesla_gps_assist import select_fix, enabled as tesla_gps_enabled
+from .tesla_gps_assist import enabled as tesla_gps_enabled
+try:
+    from openpilot.selfdrive.nap.tesla_localization import select_fix as select_position_fix
+except Exception:
+    def select_position_fix(now, comma_fix):
+        return comma_fix, {'reason': 'optional_tesla_selector_unavailable', 'selected_source': (comma_fix or {}).get('source')}
+
 from .navigation_trace import NavigationTrace, snapshot as trace_snapshot
 
 STOP_SETTINGS_PATH = Path('/data/nap_turn_settings.json')
@@ -187,7 +193,11 @@ class CommaLocation:
         # Prefer a nearly simultaneous fix with measured accuracy; an unset
         # qcom accuracy is unknown and otherwise blocks signal/turn gates.
         measured = [f for f in fixes if f['accuracy_m'] is not None and freshest['mono']-f['mono'] <= .5]
-        result = max(measured, key=lambda f: f['mono']) if measured else freshest
+        # Use the same primary GPS service as nap_mapd.
+        result = next((f for f in fixes if f['source'] == 'gpsLocation'), None)
+        if result is None:
+            # Navigation-only fallback when mapd's primary GPS is unavailable.
+            result = max(measured, key=lambda f: f['mono']) if measured else freshest
         result['wheel_speed'] = wheel_speed(now)
         return result
 
@@ -242,6 +252,7 @@ class NavigationTracker:
         self.route_id = ''
         self.progress = 0
         self.fix = None
+        self.gps_selection = {"reason": "not_sampled", "selected_source": None}
         self.last_match = 0
         self.last_request = -1e9
         self.fetching = False
@@ -411,7 +422,9 @@ class NavigationTracker:
                     'accuracy_source': self.fix.get('accuracy_source', self.fix['source']) if fresh else None,
                     'route_match': self.route_match_status(),
                     'trace': {'records_this_process':self.trace.count,'last_error':self.trace.error},
-                    'tesla_gps_assist': {'enabled': tesla_gps_enabled(),
+                    'tesla_gps_assist': {'enabled': tesla_gps_enabled(), 'configured_enabled': tesla_gps_enabled(),
+                                         'active': bool(fresh and self.fix.get('source') == 'tesla-can-timed'),
+                                         'selection': dict(self.gps_selection),
                                          'position_source': self.fix['source'] if fresh else None},
                     'position_observer': observation_snapshot(self.position_observation, now),
                     'destination': self.destination, 'navigation': self.current_guidance(now),
@@ -650,7 +663,9 @@ class NavigationTracker:
     def control_tick(self, fix, now=None):
         now = time.monotonic() if now is None else now
         with self.lock:
-            fix = select_fix(now, self.route, self.progress, fix, wheel_speed_sample(now), yaw_rate_sample(now))
+            # The same bounded selector is used by mapd. Toggle-off and
+            # failed Tesla quality checks return the original Comma fix.
+            fix, self.gps_selection = select_position_fix(now, fix)
             # Preserve dead-reckoned or held heading at stops so intersection orientation is never lost
             if fix is not None and fix.get('bearing_deg') is None and fix.get('speed', 0) < 0.5:
                 fix = dict(fix, bearing_deg=None)

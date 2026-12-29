@@ -8,7 +8,7 @@ from .vehicle_snapshot import require_park
 
 PATH=Path('/data/nap_turn_settings.json')
 LOCK=threading.Lock()
-PARAM_KEYS={"corner_assist":"NAPCornerAssist", "manual_blinker_turns":"NAPCityTurns"}
+PARAM_KEYS={"manual_blinker_turns":"NAPCityTurns"}
 
 
 def read():
