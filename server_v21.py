@@ -3393,6 +3393,66 @@ from server.nap_assistant import handle as handle_assistant
 from server.nap_assistant_data import mark_battery
 from server.nap_gemini import handle as handle_gemini
 
+
+def _parse_maps_pin(text):
+    """Parse Apple Maps, Google Maps, geo:, or raw lat,lon links into (lat, lon)."""
+    import re
+    from urllib.parse import urlparse, parse_qs
+    s = str(text or "").strip()
+    if not s:
+        return None
+    def _match_coords(txt):
+        for pat in (
+            r"!3d(-?\d{1,2}\.\d+)!4d(-?\d{1,3}\.\d+)",
+            r"@(-?\d{1,2}\.\d+),\s*(-?\d{1,3}\.\d+)",
+            r"[?&](?:q|ll|daddr|coordinate)=(-?\d{1,2}\.\d+),\s*(-?\d{1,3}\.\d+)",
+            r"geo:(-?\d{1,2}\.\d+),\s*(-?\d{1,3}\.\d+)",
+            r"^\s*(-?\d{1,2}\.\d+)[,\s]+(-?\d{1,3}\.\d+)\s*$",
+        ):
+            m = re.search(pat, txt)
+            if m:
+                lat, lon = float(m.group(1)), float(m.group(2))
+                if -85.0 <= lat <= 85.0 and -180.0 <= lon <= 180.0:
+                    return lat, lon
+        return None
+    hit = _match_coords(s)
+    if hit is not None:
+        return hit
+    # Follow short links only when no coordinates are already in the URL
+    if s.startswith(("http://", "https://")) and any(h in s for h in ("maps.app.goo.gl", "goo.gl/maps", "maps.apple")):
+        for _method in ("HEAD", "GET"):
+            try:
+                from urllib.request import Request, urlopen
+                req = Request(s, method=_method, headers={"User-Agent": "Mozilla/5.0"})
+                with urlopen(req, timeout=4.0) as resp:
+                    resolved = resp.geturl() or s
+                if resolved != s:
+                    hit = _match_coords(resolved)
+                    if hit is not None:
+                        return hit
+                    break
+            except Exception:
+                continue
+    return None
+
+
+PIN_HTML = """<!doctype html><html><head><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Easy Trip Pin</title>
+<style>body{font-family:system-ui;background:#0c1622;color:#eef6fb;padding:20px;max-width:440px;margin:auto}
+h2{color:#5de3be}input,textarea,button{width:100%;box-sizing:border-box;font-size:16px;padding:12px;margin:8px 0;border-radius:10px;border:1px solid #2b4966;background:#16283d;color:#fff}
+button{background:#18a882;border:none;font-weight:700;padding:14px}label{display:flex;gap:8px;align-items:center;margin:10px 0}#msg{margin-top:12px;font-weight:600}</style>
+</head><body><h2>Send Destination to Car</h2>
+<form id=f><textarea id=pin rows=3 placeholder="Paste Google/Apple Maps link or lat, lon" required></textarea>
+<input id=name placeholder="Name (optional, e.g. School)">
+<label><input type=checkbox id=fav style="width:auto" checked> Save to Favorites</label>
+<button type=submit>Send to Easy Trip</button></form><div id=msg></div>
+<script>f.onsubmit=async e=>{e.preventDefault();msg.textContent='Sending...';
+let r=await fetch('/api/easy_trip_pin',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({link:pin.value,name:name.value,save_favorite:fav.checked})});
+let j=await r.json();msg.style.color=r.ok?'#6dffcb':'#ff8d80';msg.textContent=j.message||j.error||'Done';};</script>
+</body></html>"""
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*a): pass
     def send_json(self, o, status=200):
@@ -3518,6 +3578,14 @@ class Handler(BaseHTTPRequestHandler):
         if enginefx is not None and p.startswith("/enginefx"):
             if enginefx.handle(self, p): return
         if handle_assistant(self, p, STATE, LOCK): return
+        if p == "/pin":
+            body = PIN_HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if p == "/api/control/replay":
             if self.client_address[0] not in ("127.0.0.1", "::1"):
                 return self.send_json({"error":"localhost_only"},403)
@@ -3776,6 +3844,21 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             n = int(self.headers.get("Content-Length", "0"))
             if n < 0 or n > NAV_MAX_BODY: return self.send_json({"error": "payload too large"}, 413)
             d = json.loads(self.rfile.read(n).decode())
+            if p == "/api/easy_trip_pin":
+                coords = _parse_maps_pin(d.get("link") or d.get("text") or "")
+                if coords is None:
+                    return self.send_json({"error": "Could not find coordinates in that link. Paste a Maps link or lat, lon."}, 400)
+                lat, lon = coords
+                name = str(d.get("name") or "").strip()[:32] or f"Pin {lat:.3f},{lon:.3f}"
+                label = f"{name} ({lat:.4f}, {lon:.4f})"
+                import sys
+                if "/data" not in sys.path:
+                    sys.path.insert(0, "/data")
+                from openpilot.selfdrive.nap.easy_trip_bridge import record_recent, save_preset
+                record_recent(name, label, lat, lon)
+                if bool(d.get("save_favorite", True)):
+                    save_preset(name, label, lat, lon)
+                return self.send_json({"ok": True, "name": name, "lat": lat, "lon": lon, "message": f"Sent {name} to Easy Trip!"})
             if p == "/api/nav/update":
                 nav = update_navigation(d)
                 return self.send_json({"ok": True, "navigation": nav})
