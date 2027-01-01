@@ -3142,7 +3142,7 @@ body.d3-eco #page-world3d *{backdrop-filter:none!important;-webkit-backdrop-filt
  <article class="drive-panel battery-panel"><div class="panel-head"><span class="label">Battery</span><span class="panel-index">02 / POWER</span></div><div class="battery-number"><span id="overview-soc">--</span><small>%</small></div><div class="battery-caption"><span id="overview-range">--</span> MI RATED</div><div class="battery-power"><span id="overview-power">--</span> kW</div><div class="power-track"><div class="power-side regen"><i id="overview-regen-bar" class="power-fill"></i></div><i class="power-zero"></i><div class="power-side drive"><i id="overview-drive-bar" class="power-fill"></i></div></div></article>
  <div id="home-personality-slot" class="home-slot personality-slot"></div>
  <div id="home-feature-slot" class="home-slot feature-slot"></div>
- <article class="drive-panel nav-panel"><div class="label">Navigation</div><div id="nav-state" class="nav-value">No route</div><div id="nav-detail" class="sub">Phone guidance is available.</div></article>
+ <article class="drive-panel nav-panel"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px"><span class="label" style="margin:0">Navigation · Easy Trip</span><div style="display:flex;gap:6px;flex-wrap:wrap"><button id="et-mode-btn" type="button" onclick="etCycleMode()" style="border:1px solid #393732;background:#1b1a18;color:#f4f1e8;border-radius:999px;padding:4px 10px;font-size:.7rem;font-weight:800;letter-spacing:.06em;cursor:pointer">OFF</button><button id="et-voice-btn" type="button" onclick="etToggle('voice_intent_enabled')" style="border:1px solid #393732;background:#1b1a18;color:#a5a095;border-radius:999px;padding:4px 9px;font-size:.7rem;font-weight:800;cursor:pointer">VOICE</button><button id="et-speed-btn" type="button" onclick="etToggle('speed_assist_enabled')" style="border:1px solid #393732;background:#1b1a18;color:#a5a095;border-radius:999px;padding:4px 9px;font-size:.7rem;font-weight:800;cursor:pointer">SPEED</button></div></div><div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><div id="nav-state" class="nav-value" style="font-size:1.2rem">No route</div><button type="button" onclick="etClear()" style="border:1px solid #59322f;background:#2a1716;color:#ff9b95;border-radius:8px;padding:4px 10px;font-size:.72rem;font-weight:800;cursor:pointer">Clear</button></div><div id="nav-detail" class="sub" style="margin-top:3px">Search an address, place, or paste a Maps link.</div><form onsubmit="return etSubmit(event)" style="display:flex;gap:6px;margin-top:10px"><input id="et-q" type="text" placeholder="Address, business, ZIP, or Maps link…" autocomplete="off" style="flex:1;min-width:0;border:1px solid #393732;background:#0c0c0b;color:#f4f1e8;border-radius:10px;padding:9px 11px;font-size:.88rem;outline:none"><button type="submit" style="border:0;background:#f4a641;color:#171007;border-radius:10px;padding:9px 14px;font-size:.82rem;font-weight:900;cursor:pointer">Go</button></form><div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:8px"><button type="button" onclick="etQuick('Home')" class="pill" style="cursor:pointer;background:#1b1a18">Home</button><button type="button" onclick="etQuick('Richland')" class="pill" style="cursor:pointer;background:#1b1a18">Richland</button><button type="button" onclick="etQuick('Lebanon')" class="pill" style="cursor:pointer;background:#1b1a18">Lebanon</button><button type="button" onclick="etQuick('St Robert')" class="pill" style="cursor:pointer;background:#1b1a18">St Robert</button><label style="margin-left:auto;display:inline-flex;align-items:center;gap:4px;font-size:.72rem;color:#a5a095;cursor:pointer"><input id="et-fav" type="checkbox" style="margin:0">★ Save</label></div><div id="et-results" style="display:none;margin-top:8px;border-top:1px solid #24231f;padding-top:6px"></div><div id="et-msg" class="sub" style="margin-top:6px;min-height:1em"></div></article>
  <article class="drive-panel mode-panel"><div class="label">OpenPilot control</div><div class="mode-status"><span>Lateral steering <b id="mode-lateral">--</b></span><span>Longitudinal speed <b id="mode-longitudinal">--</b></span><span>Experimental mode <b id="mode-experimental">--</b></span></div><div class="sub" id="mode-detail">Waiting for live control data</div></article>
  <details class="home-details"><summary>System and recording details <span>DIAGNOSTICS ›</span></summary><div class="home-detail-grid"><article class="card"><div class="label">System</div><div class="metric-row"><span>CPU</span><b id="overview-cpu">--</b></div><div class="metric-row"><span>Storage</span><b id="overview-storage">--</b></div><div class="metric-row"><span>Uptime</span><b id="overview-uptime">--</b></div></article><article class="card"><div class="label">Recording ledger</div><button class="button" onclick="loadDiagnostics()">Check now</button><div id="overview-counts" class="count-grid"></div><div id="overview-db" class="diag">Checking database…</div></article><article class="card"><div class="label">Recent setting changes</div><div id="home-audit-slot"></div></article></div></details>
 </div></section>
@@ -3378,6 +3378,71 @@ window.d3Stop=function(){document.getElementById('spatial-frame').src='about:bla
 if(activeTab==='world3d')window.d3Start();
 </script>
 
+
+<script>
+let etState={enabled:false,mode:'shadow',voice_intent_enabled:false,speed_assist_enabled:false,destination_text:''};
+function etPaint(){
+  const mb=$('et-mode-btn'),vb=$('et-voice-btn'),sb=$('et-speed-btn');
+  if(mb){
+    const lbl=!etState.enabled?'OFF':(etState.mode==='intent'?'INTENT':'SHADOW');
+    mb.textContent=lbl;
+    mb.style.background=!etState.enabled?'#1b1a18':(etState.mode==='intent'?'#154938':'#183a54');
+    mb.style.borderColor=!etState.enabled?'#393732':(etState.mode==='intent'?'#2e9b74':'#3579ab');
+    mb.style.color=!etState.enabled?'#a5a095':(etState.mode==='intent'?'#7df0c4':'#8cd2ff');
+  }
+  if(vb){const on=!!etState.voice_intent_enabled;vb.textContent=on?'VOICE ON':'VOICE OFF';vb.style.color=on?'#79b8ff':'#a5a095';vb.style.borderColor=on?'#2e5b8a':'#393732';}
+  if(sb){const on=!!etState.speed_assist_enabled;sb.textContent=on?'SPEED ON':'SPEED OFF';sb.style.color=on?'#b997ff':'#a5a095';sb.style.borderColor=on?'#5c438a':'#393732';}
+  if(etState.destination_text){
+    setText('nav-state',etState.destination_text);
+    const dm=etState.distance_m;
+    setText('nav-detail',`${!etState.enabled?'OFF':etState.mode.toUpperCase()}${dm?' · '+(dm/1609.34).toFixed(1)+' mi':''}${etState.route_status?' · '+etState.route_status.replace(/_/g,' '):''}`);
+  }else if(etState.enabled){
+    setText('nav-state','No destination');
+    setText('nav-detail',`Easy Trip ${etState.mode.toUpperCase()} · enter an address or Maps link.`);
+  }
+}
+async function etLoad(){try{const d=await fetchJson('/api/easy_trip/status');if(d&&d.ok){etState=d;etPaint();}}catch(e){}}
+async function etCycleMode(){
+  let upd=!etState.enabled?{enabled:true,mode:'shadow'}:(etState.mode==='shadow'?{enabled:true,mode:'intent'}:{enabled:false,mode:'shadow'});
+  try{const d=await fetchJson('/api/easy_trip/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(upd)});etState=d;etPaint();}catch(e){toast('Mode update failed',true);}
+}
+async function etToggle(k){
+  const upd={};upd[k]=!etState[k];
+  try{const d=await fetchJson('/api/easy_trip/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(upd)});etState=d;etPaint();}catch(e){toast('Toggle failed',true);}
+}
+async function etClear(){
+  try{const d=await fetchJson('/api/easy_trip/clear',{method:'POST'});etState=d;etPaint();$('et-results').style.display='none';$('et-msg').textContent='Destination cleared.';}catch(e){toast('Clear failed',true);}
+}
+function etQuick(q){$('et-q').value=q;etSubmit({preventDefault(){}});}
+async function etPick(item){
+  $('et-results').style.display='none';$('et-msg').textContent='Setting '+item.name+'…';
+  try{
+    const d=await fetchJson('/api/easy_trip/set',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({name:item.name,label:item.label,lat:item.lat,lon:item.lon,enabled:true,save_favorite:$('et-fav').checked})});
+    etState=d;etPaint();$('et-q').value='';$('et-msg').style.color='#70d68b';$('et-msg').textContent=d.message||('Route set: '+item.name);
+  }catch(e){$('et-msg').style.color='#ff6f69';$('et-msg').textContent='Failed to set destination.';}
+}
+async function etSubmit(e){
+  if(e&&e.preventDefault)e.preventDefault();
+  const q=($('et-q').value||'').trim();if(!q)return false;
+  $('et-msg').style.color='#a5a095';$('et-msg').textContent='Searching…';
+  try{
+    const d=await fetchJson('/api/easy_trip/set',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({query:q,save_favorite:$('et-fav').checked,search_first:true})});
+    if(d.candidates&&d.candidates.length>1){
+      const box=$('et-results');box.style.display='block';
+      box.innerHTML=d.candidates.map((it,i)=>`<button type="button" data-i="${i}" style="display:flex;justify-content:space-between;align-items:center;width:100%;text-align:left;border:1px solid #2b2a27;background:#141412;color:#f4f1e8;border-radius:9px;padding:8px 10px;margin:4px 0;cursor:pointer"><span><b>${esc(it.name)}</b><br><small style="color:#a5a095">${esc((it.label||'').slice(0,58))}</small></span><span style="color:#f4a641;font-weight:800;font-size:.78rem;white-space:nowrap;margin-left:8px">${it.distance_km!=null?(it.distance_km*0.621371).toFixed(1)+' mi':'GO'}</span></button>`).join('');
+      box.querySelectorAll('button').forEach(b=>b.onclick=()=>etPick(d.candidates[+b.dataset.i]));
+      $('et-msg').textContent=`Tap a match (${d.candidates.length} found):`;
+    }else if(d.ok){
+      etState=d;etPaint();$('et-results').style.display='none';$('et-q').value='';
+      $('et-msg').style.color='#70d68b';$('et-msg').textContent=d.message||('Set: '+d.destination_text);
+    }
+  }catch(err){$('et-msg').style.color='#ff6f69';$('et-msg').textContent='No matching address or link found.';}
+  return false;
+}
+setTimeout(etLoad,400);setInterval(()=>{if(!document.hidden&&activeTab==='overview')etLoad();},4000);
+</script>
 </body></html>"""
 
 from server.phone_navigation.phone_nav import PhoneNavigation
@@ -3452,6 +3517,39 @@ body:JSON.stringify({link:pin.value,name:name.value,save_favorite:fav.checked})}
 let j=await r.json();msg.style.color=r.ok?'#6dffcb':'#ff8d80';msg.textContent=j.message||j.error||'Done';};</script>
 </body></html>"""
 
+
+
+def _easy_trip_status_payload():
+    import sys
+    if "/data" not in sys.path:
+        sys.path.insert(0, "/data")
+    from openpilot.selfdrive.nap.easy_trip_bridge import read_config
+    cfg = read_config()
+    dist_m = None
+    route_status = ""
+    try:
+        with open("/dev/shm/nap_map_context.json", encoding="utf-8") as f:
+            ctx = json.loads(f.read(65536))
+        et = ctx.get("easy_trip") if isinstance(ctx, dict) else {}
+        if isinstance(et, dict):
+            route_status = str(et.get("route_status") or "")
+            dst = et.get("destination") or {}
+            if isinstance(dst, dict) and isinstance(dst.get("distance_m"), (int, float)):
+                dist_m = round(float(dst["distance_m"]), 1)
+    except (OSError, ValueError, TypeError):
+        pass
+    return {
+        "ok": True,
+        "enabled": bool(cfg.get("enabled")),
+        "mode": str(cfg.get("mode") or "shadow"),
+        "voice_intent_enabled": bool(cfg.get("voice_intent_enabled")),
+        "speed_assist_enabled": bool(cfg.get("speed_assist_enabled")),
+        "destination_text": str(cfg.get("destination_text") or ""),
+        "destination_lat": cfg.get("destination_lat"),
+        "destination_lon": cfg.get("destination_lon"),
+        "distance_m": dist_m,
+        "route_status": route_status,
+    }
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*a): pass
@@ -3697,6 +3795,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(history_payload(q.get("type", ["all"])[0], q.get("limit", [100])[0], q.get("days", [0])[0]))
         elif p == "/api/nav/status":
             self.send_json(navigation_snapshot())
+        elif p == "/api/easy_trip/status":
+            self.send_json(_easy_trip_status_payload())
+        elif p == "/api/easy_trip/search":
+            q = parse_qs(urlparse(self.path).query).get("q", [""])[0].strip()
+            import sys
+            if "/data" not in sys.path: sys.path.insert(0, "/data")
+            from openpilot.selfdrive.nap.easy_trip_bridge import search_destinations
+            hits, msg = search_destinations(q, near_lat=37.7763, near_lon=-92.3860, limit=5, allow_online=True)
+            self.send_json({"ok": True, "hits": hits, "message": msg})
         elif p == "/api/routes":
             self.send_json(get_routes())
         elif p.startswith("/api/log/"):
@@ -3859,6 +3966,67 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 if bool(d.get("save_favorite", True)):
                     save_preset(name, label, lat, lon)
                 return self.send_json({"ok": True, "name": name, "lat": lat, "lon": lon, "message": f"Sent {name} to Easy Trip!"})
+            if p == "/api/easy_trip/clear":
+                import sys
+                if "/data" not in sys.path: sys.path.insert(0, "/data")
+                from openpilot.selfdrive.nap.easy_trip_bridge import clear_destination
+                clear_destination()
+                return self.send_json(_easy_trip_status_payload())
+            if p == "/api/easy_trip/set":
+                import sys
+                if "/data" not in sys.path: sys.path.insert(0, "/data")
+                from openpilot.selfdrive.nap.easy_trip_bridge import write_config, record_recent, save_preset, search_destinations
+                upd = {}
+                for k in ("enabled", "voice_intent_enabled", "speed_assist_enabled"):
+                    if k in d: upd[k] = bool(d[k])
+                if "mode" in d: upd["mode"] = "intent" if str(d["mode"]).lower() == "intent" else "shadow"
+                msg = ""
+                if d.get("lat") is not None and d.get("lon") is not None:
+                    lat, lon = float(d["lat"]), float(d["lon"])
+                    name = str(d.get("name") or d.get("query") or f"Pin {lat:.3f},{lon:.3f}").strip()[:32]
+                    label = str(d.get("label") or f"{name} ({lat:.4f}, {lon:.4f})")[:96]
+                    upd.update({"destination_text": name, "destination_lat": lat, "destination_lon": lon, "enabled": True})
+                    record_recent(name, label, lat, lon)
+                    if bool(d.get("save_favorite")): save_preset(name, label, lat, lon)
+                    msg = f"Route set: {name}"
+                elif d.get("query") or d.get("link"):
+                    q = str(d.get("query") or d.get("link")).strip()
+                    coords = _parse_maps_pin(q)
+                    if coords is not None:
+                        lat, lon = coords
+                        name = str(d.get("name") or "").strip()[:32] or f"Pin {lat:.3f},{lon:.3f}"
+                        label = f"{name} ({lat:.4f}, {lon:.4f})"
+                        upd.update({"destination_text": name, "destination_lat": lat, "destination_lon": lon, "enabled": True})
+                        record_recent(name, label, lat, lon)
+                        if bool(d.get("save_favorite")): save_preset(name, label, lat, lon)
+                        msg = f"Pin set: {name}"
+                    else:
+                        near_lat, near_lon = 37.7763, -92.3860
+                        try:
+                            with open("/dev/shm/nap_map_context.json", encoding="utf-8") as _f:
+                                _fdr = (json.loads(_f.read(65536)).get("fused_dr") or {})
+                            if isinstance(_fdr.get("lat"), (int, float)) and isinstance(_fdr.get("lon"), (int, float)):
+                                near_lat, near_lon = float(_fdr["lat"]), float(_fdr["lon"])
+                        except Exception:
+                            pass
+                        hits, _ = search_destinations(q, near_lat=near_lat, near_lon=near_lon, limit=5, allow_online=True)
+                        if not hits:
+                            return self.send_json({"error": "No matching address or Maps link found."}, 404)
+                        if bool(d.get("search_first")) and len(hits) > 1:
+                            return self.send_json({"ok": True, "candidates": hits})
+                        h0 = hits[0]
+                        lat, lon = float(h0["lat"]), float(h0["lon"])
+                        name = str(h0.get("name") or q)[:32]
+                        label = str(h0.get("label") or name)[:96]
+                        upd.update({"destination_text": name, "destination_lat": lat, "destination_lon": lon, "enabled": True})
+                        record_recent(name, label, lat, lon)
+                        if bool(d.get("save_favorite")): save_preset(name, label, lat, lon)
+                        msg = f"Route set: {name}"
+                if upd:
+                    write_config(upd)
+                res = _easy_trip_status_payload()
+                if msg: res["message"] = msg
+                return self.send_json(res)
             if p == "/api/nav/update":
                 nav = update_navigation(d)
                 return self.send_json({"ok": True, "navigation": nav})
