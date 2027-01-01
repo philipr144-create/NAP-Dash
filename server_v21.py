@@ -4027,6 +4027,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 if "/data" not in sys.path: sys.path.insert(0, "/data")
                 from openpilot.selfdrive.nap.easy_trip_bridge import clear_destination
                 clear_destination()
+                try:
+                    PHONE_NAV.tracker.stop()
+                except Exception:
+                    pass
+                try:
+                    clear_navigation()
+                except Exception:
+                    pass
                 return self.send_json(_easy_trip_status_payload())
             if p == "/api/easy_trip/set":
                 import sys
