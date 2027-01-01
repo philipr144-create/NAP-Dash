@@ -3143,6 +3143,7 @@ body.d3-eco #page-world3d *{backdrop-filter:none!important;-webkit-backdrop-filt
  <div id="home-personality-slot" class="home-slot personality-slot"></div>
  <div id="home-feature-slot" class="home-slot feature-slot"></div>
  <article class="drive-panel nav-panel"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px"><span class="label" style="margin:0">Navigation · Easy Trip</span><div style="display:flex;gap:6px;flex-wrap:wrap"><button id="et-mode-btn" type="button" onclick="etCycleMode()" style="border:1px solid #393732;background:#1b1a18;color:#f4f1e8;border-radius:999px;padding:4px 10px;font-size:.7rem;font-weight:800;letter-spacing:.06em;cursor:pointer">OFF</button><button id="et-voice-btn" type="button" onclick="etToggle('voice_intent_enabled')" style="border:1px solid #393732;background:#1b1a18;color:#a5a095;border-radius:999px;padding:4px 9px;font-size:.7rem;font-weight:800;cursor:pointer">VOICE</button><button id="et-speed-btn" type="button" onclick="etToggle('speed_assist_enabled')" style="border:1px solid #393732;background:#1b1a18;color:#a5a095;border-radius:999px;padding:4px 9px;font-size:.7rem;font-weight:800;cursor:pointer">SPEED</button></div></div><div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><div id="nav-state" class="nav-value" style="font-size:1.2rem">No route</div><button type="button" onclick="etClear()" style="border:1px solid #59322f;background:#2a1716;color:#ff9b95;border-radius:8px;padding:4px 10px;font-size:.72rem;font-weight:800;cursor:pointer">Clear</button></div><div id="nav-detail" class="sub" style="margin-top:3px">Search an address, place, or paste a Maps link.</div><form onsubmit="return etSubmit(event)" style="display:flex;gap:6px;margin-top:10px"><input id="et-q" type="text" placeholder="Address, business, ZIP, or Maps link…" autocomplete="off" style="flex:1;min-width:0;border:1px solid #393732;background:#0c0c0b;color:#f4f1e8;border-radius:10px;padding:9px 11px;font-size:.88rem;outline:none"><button type="submit" style="border:0;background:#f4a641;color:#171007;border-radius:10px;padding:9px 14px;font-size:.82rem;font-weight:900;cursor:pointer">Go</button></form><div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:8px"><button type="button" onclick="etQuick('Home')" class="pill" style="cursor:pointer;background:#1b1a18">Home</button><button type="button" onclick="etQuick('Richland')" class="pill" style="cursor:pointer;background:#1b1a18">Richland</button><button type="button" onclick="etQuick('Lebanon')" class="pill" style="cursor:pointer;background:#1b1a18">Lebanon</button><button type="button" onclick="etQuick('St Robert')" class="pill" style="cursor:pointer;background:#1b1a18">St Robert</button><label style="margin-left:auto;display:inline-flex;align-items:center;gap:4px;font-size:.72rem;color:#a5a095;cursor:pointer"><input id="et-fav" type="checkbox" style="margin:0">★ Save</label></div><div id="et-results" style="display:none;margin-top:8px;border-top:1px solid #24231f;padding-top:6px"></div><div id="et-msg" class="sub" style="margin-top:6px;min-height:1em"></div></article>
+ <article class="drive-panel" style="grid-column:span 3;padding:12px 18px"><div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"><div><div class="label" style="margin:0">Steering Takeover Torque</div><div class="sub" style="margin:2px 0 0">Live thresholds (applies in ~1 s) · Hands-on level 3 always overrides</div></div><div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap"><div style="display:flex;align-items:center;gap:6px"><span class="sub" style="margin:0">&lt;15 mph</span><button type="button" class="button" style="padding:5px 10px" onclick="stStep('low_speed_nm',-0.5)">−</button><b id="st-low-val" style="min-width:56px;text-align:center;color:var(--cyan)">5.0 Nm</b><button type="button" class="button" style="padding:5px 10px" onclick="stStep('low_speed_nm',0.5)">+</button></div><div style="display:flex;align-items:center;gap:6px"><span class="sub" style="margin:0">≥15 mph</span><button type="button" class="button" style="padding:5px 10px" onclick="stStep('high_speed_nm',-0.5)">−</button><b id="st-high-val" style="min-width:56px;text-align:center;color:var(--cyan)">3.0 Nm</b><button type="button" class="button" style="padding:5px 10px" onclick="stStep('high_speed_nm',0.5)">+</button></div><button type="button" class="button" style="padding:5px 10px;font-size:.75rem" onclick="stReset()">Defaults</button></div></div><div id="st-msg" class="sub" style="margin-top:4px;min-height:.9em"></div></article>
  <article class="drive-panel mode-panel"><div class="label">OpenPilot control</div><div class="mode-status"><span>Lateral steering <b id="mode-lateral">--</b></span><span>Longitudinal speed <b id="mode-longitudinal">--</b></span><span>Experimental mode <b id="mode-experimental">--</b></span></div><div class="sub" id="mode-detail">Waiting for live control data</div></article>
  <details class="home-details"><summary>System and recording details <span>DIAGNOSTICS ›</span></summary><div class="home-detail-grid"><article class="card"><div class="label">System</div><div class="metric-row"><span>CPU</span><b id="overview-cpu">--</b></div><div class="metric-row"><span>Storage</span><b id="overview-storage">--</b></div><div class="metric-row"><span>Uptime</span><b id="overview-uptime">--</b></div></article><article class="card"><div class="label">Recording ledger</div><button class="button" onclick="loadDiagnostics()">Check now</button><div id="overview-counts" class="count-grid"></div><div id="overview-db" class="diag">Checking database…</div></article><article class="card"><div class="label">Recent setting changes</div><div id="home-audit-slot"></div></article></div></details>
 </div></section>
@@ -3444,7 +3445,26 @@ async function etSubmit(e){
   }catch(err){$('et-msg').style.color='#ff6f69';$('et-msg').textContent='No matching address or link found.';}
   return false;
 }
-setTimeout(etLoad,400);setInterval(()=>{if(!document.hidden&&activeTab==='overview')etLoad();},4000);
+let stState={low_speed_nm:5.0,high_speed_nm:3.0,low_min_nm:2.0,low_max_nm:10.0,high_min_nm:2.0,high_max_nm:8.0};
+function stPaint(){
+  const lv=$('st-low-val'),hv=$('st-high-val');
+  if(lv)lv.textContent=Number(stState.low_speed_nm).toFixed(1)+' Nm';
+  if(hv)hv.textContent=Number(stState.high_speed_nm).toFixed(1)+' Nm';
+}
+async function stLoad(){try{const d=await fetchJson('/api/steer_takeover/status');if(d&&d.ok){stState=d;stPaint();}}catch(e){}}
+async function stSave(upd,note){
+  try{const d=await fetchJson('/api/steer_takeover/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(upd)});
+  if(d&&d.ok){stState=d;stPaint();const m=$('st-msg');if(m){m.style.color='#70d68b';m.textContent=note||'Saved.';}}}
+  catch(e){const m=$('st-msg');if(m){m.style.color='#ff6f69';m.textContent='Save failed.';}toast('Takeover save failed',true);}
+}
+function stStep(k,delta){
+  const lo=k==='low_speed_nm'?Number(stState.low_min_nm||2):Number(stState.high_min_nm||2);
+  const hi=k==='low_speed_nm'?Number(stState.low_max_nm||10):Number(stState.high_max_nm||8);
+  const next=Math.max(lo,Math.min(hi,Math.round((Number(stState[k])+delta)*2)/2));
+  const upd={};upd[k]=next;stSave(upd,(k==='low_speed_nm'?'<15 mph':'≥15 mph')+' set to '+next.toFixed(1)+' Nm');
+}
+function stReset(){stSave({low_speed_nm:5.0,high_speed_nm:3.0},'Reset to defaults (5.0 / 3.0 Nm).');}
+setTimeout(()=>{etLoad();stLoad();},400);setInterval(()=>{if(!document.hidden&&activeTab==='overview'){etLoad();stLoad();}},4000);
 </script>
 </body></html>"""
 
@@ -3814,6 +3834,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(navigation_snapshot())
         elif p == "/api/easy_trip/status":
             self.send_json(_easy_trip_status_payload())
+        elif p == "/api/steer_takeover/status":
+            import sys
+            if "/data/openpilot/opendbc_repo" not in sys.path: sys.path.insert(0, "/data/openpilot/opendbc_repo")
+            from opendbc.car.tesla.preap.steering_override import read_takeover_config
+            res = read_takeover_config()
+            res["ok"] = True
+            self.send_json(res)
         elif p == "/api/easy_trip/search":
             q = parse_qs(urlparse(self.path).query).get("q", [""])[0].strip()
             import sys
@@ -3984,6 +4011,17 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 if bool(d.get("save_favorite", True)):
                     save_preset(name, label, lat, lon)
                 return self.send_json({"ok": True, "name": name, "lat": lat, "lon": lon, "message": f"Sent {name} to Easy Trip!"})
+            if p == "/api/steer_takeover/set":
+                import sys
+                if "/data/openpilot/opendbc_repo" not in sys.path: sys.path.insert(0, "/data/openpilot/opendbc_repo")
+                from opendbc.car.tesla.preap.steering_override import write_takeover_config
+                upd = {}
+                for k in ("low_speed_nm", "high_speed_nm"):
+                    if k in d:
+                        upd[k] = float(d[k])
+                res = write_takeover_config(upd)
+                res["ok"] = True
+                return self.send_json(res)
             if p == "/api/easy_trip/clear":
                 import sys
                 if "/data" not in sys.path: sys.path.insert(0, "/data")
