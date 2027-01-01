@@ -3399,6 +3399,9 @@ function etPaint(){
   }else if(etState.enabled){
     setText('nav-state','No destination');
     setText('nav-detail',`Easy Trip ${etState.mode.toUpperCase()} · enter an address or Maps link.`);
+  }else{
+    setText('nav-state','No route');
+    setText('nav-detail','Easy Trip OFF · enter an address or Maps link.');
   }
 }
 async function etLoad(){try{const d=await fetchJson('/api/easy_trip/status');if(d&&d.ok){etState=d;etPaint();}}catch(e){}}
@@ -3411,7 +3414,7 @@ async function etToggle(k){
   try{const d=await fetchJson('/api/easy_trip/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(upd)});etState=d;etPaint();}catch(e){toast('Toggle failed',true);}
 }
 async function etClear(){
-  try{const d=await fetchJson('/api/easy_trip/clear',{method:'POST'});etState=d;etPaint();$('et-results').style.display='none';$('et-msg').textContent='Destination cleared.';}catch(e){toast('Clear failed',true);}
+  try{const d=await fetchJson('/api/easy_trip/clear',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});etState=d;etPaint();$('et-results').style.display='none';$('et-q').value='';$('et-msg').style.color='#70d68b';$('et-msg').textContent='Destination cleared.';}catch(e){$('et-msg').style.color='#ff6f69';$('et-msg').textContent='Clear failed: '+(e.message||e);toast('Clear failed',true);}
 }
 function etQuick(q){$('et-q').value=q;etSubmit({preventDefault(){}});}
 async function etPick(item){
@@ -3531,11 +3534,25 @@ def _easy_trip_status_payload():
         with open("/dev/shm/nap_map_context.json", encoding="utf-8") as f:
             ctx = json.loads(f.read(65536))
         et = ctx.get("easy_trip") if isinstance(ctx, dict) else {}
-        if isinstance(et, dict):
-            route_status = str(et.get("route_status") or "")
+        c_lat, c_lon = cfg.get("destination_lat"), cfg.get("destination_lon")
+        if isinstance(et, dict) and c_lat is not None and c_lon is not None:
             dst = et.get("destination") or {}
-            if isinstance(dst, dict) and isinstance(dst.get("distance_m"), (int, float)):
-                dist_m = round(float(dst["distance_m"]), 1)
+            if (isinstance(dst, dict)
+                and isinstance(dst.get("lat"), (int, float)) and isinstance(dst.get("lon"), (int, float))
+                and abs(float(dst["lat"]) - float(c_lat)) < 1e-4
+                and abs(float(dst["lon"]) - float(c_lon)) < 1e-4):
+                route_status = str(et.get("route_status") or "")
+                if isinstance(dst.get("distance_m"), (int, float)):
+                    dist_m = round(float(dst["distance_m"]), 1)
+            else:
+                fdr = ctx.get("fused_dr") or {}
+                if isinstance(fdr.get("lat"), (int, float)) and isinstance(fdr.get("lon"), (int, float)):
+                    import math as _m
+                    rlat1, rlat2 = _m.radians(float(fdr["lat"])), _m.radians(float(c_lat))
+                    dlat, dlon = rlat2 - rlat1, _m.radians(float(c_lon) - float(fdr["lon"]))
+                    a = _m.sin(dlat/2)**2 + _m.cos(rlat1)*_m.cos(rlat2)*_m.sin(dlon/2)**2
+                    dist_m = round(12742000.0 * _m.atan2(_m.sqrt(a), _m.sqrt(max(0.0, 1.0 - a))), 1)
+                route_status = "pending" if cfg.get("enabled") else ""
     except (OSError, ValueError, TypeError):
         pass
     return {
@@ -3950,7 +3967,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         try:
             n = int(self.headers.get("Content-Length", "0"))
             if n < 0 or n > NAV_MAX_BODY: return self.send_json({"error": "payload too large"}, 413)
-            d = json.loads(self.rfile.read(n).decode())
+            raw_body = self.rfile.read(n).decode() if n > 0 else ""
+            d = json.loads(raw_body) if raw_body.strip() else {}
             if p == "/api/easy_trip_pin":
                 coords = _parse_maps_pin(d.get("link") or d.get("text") or "")
                 if coords is None:
